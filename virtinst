@@ -261,12 +261,12 @@ The guest can modify shared files. Only share directories you trust it to write.
         help="Cloud-init configuration (default: %(default)s).",
     )
     p.add_argument(
-        "-r",
+        "-m",
         "--memory",
         type=positive,
-        default=16384,
-        metavar="MiB",
-        help="Guest memory (default: %(default)s MiB).",
+        default=16,
+        metavar="GiB",
+        help="Guest memory (default: %(default)s GiB).",
     )
     p.add_argument(
         "-c",
@@ -288,9 +288,6 @@ The guest can modify shared files. Only share directories you trust it to write.
         "-b",
         "--bridge",
         help="Use a host bridge instead of libvirt's 'default' network.",
-    )
-    p.add_argument(
-        "-m", "--mac", help="Guest MAC address (default: automatically assigned)."
     )
     p.add_argument(
         "-U",
@@ -323,6 +320,9 @@ The guest can modify shared files. Only share directories you trust it to write.
         default=[],
         metavar="DIR:TAG",
         help="Expose host directory DIR via virtiofs on every boot. TAG is the guest mount tag, not a path. Repeat for more shares.",
+    )
+    p.add_argument(
+        "--mac", help="Guest MAC address (default: automatically assigned)."
     )
     p.add_argument(
         "--sha256",
@@ -442,7 +442,7 @@ def install_command(args, img, disks, metadata):
         "--osinfo",
         osinfo,
         "--memory",
-        str(args.memory),
+        str(args.memory * 1024),  # virt-install expects MiB.
         "--memorybacking",
         "source.type=memfd,access.mode=shared",
         "--vcpus",

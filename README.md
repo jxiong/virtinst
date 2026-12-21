@@ -20,13 +20,15 @@ Keep custom options such as `User` in the main config. Generated aliases use `St
 
 ## Usage
 
+`-m` / `--memory` takes whole GiB (default: 16). For example, use `-m 8` for 8 GiB. Use `--mac` to specify a MAC address.
+
 ```bash
 ./virtinst -L                    # Show current releases
 ./virtinst -L -v                 # Include download URLs (-Lv also works)
 ./virtinst -L rocky -v           # Show only Rocky images and URLs
 ./virtinst -L rocky9             # Include archived point releases
 ./virtinst -n ubt24 -i ubuntu24.04
-./virtinst -n rocky10 -i rocky10 -s 64 -r 8192 -c 4
+./virtinst -n rocky10 -i rocky10 -s 64 -m 8 -c 4
 ./virtinst -n ol9 -i ol9
 ./virtinst -n leap156 -i leap15.6
 ```
@@ -36,7 +38,7 @@ Keep custom options such as `User` in the main config. Generated aliases use `St
 Preview a VM with two sparse raw disks and a persistent virtiofs share:
 
 ```bash
-./virtinst --name lab --image rocky9.4 --size 64 --memory 8192 --cpus 4 \
+./virtinst --name lab --image rocky9.4 --size 64 --memory 8 --cpus 4 \
     --disk mdt,8 --disk ost1,32 --share "$HOME/srcs:srcs" --dry-run
 ```
 
@@ -99,7 +101,9 @@ srcs  /home/jxiong/srcs  virtiofs  defaults,nofail  0  0
 
 ## Legacy ISO Installation
 
-If you need an interactive serial-console install from a DVD ISO under `/home/_kvm/iso/` instead of a cloud image (adjust `--name`, `--osinfo`, and `--location` as needed, e.g. `rocky8` / `rocky9`):
+For an interactive installation from a DVD ISO, adjust `--name`, `--osinfo`, and `--location` below.
+
+This example calls `virt-install` directly. It takes memory in **MiB**, so `--memory 16384` is equivalent to `./virtinst -m 16` (16 GiB).
 
 ```bash
 virt-install --connect qemu:///system \

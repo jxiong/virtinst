@@ -138,6 +138,30 @@ class ProvisionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             vm.install_command(self.args, self.img, disks, "meta")
 
+    @patch.object(vm, "output", return_value="rhel10-unknown")
+    def test_memory_gib(self, output):
+        for flags, mib in [
+            ([], "16384"),
+            (["-m", "8"], "8192"),
+            (["--memory", "3"], "3072"),
+        ]:
+            with self.subTest(flags=flags):
+                args = vm.arguments(["-n", "lab", "-i", "rocky10", *flags])
+                disks = vm.disk_plan(args, self.dir)
+                cmd = vm.install_command(args, self.img, disks, "meta")
+                self.assertEqual(cmd[cmd.index("--memory") + 1], mib)
+
+    def test_memory_and_mac(self):
+        mac = "52:54:00:12:34:56"
+        base = ["-n", "lab", "-i", "rocky10"]
+        args = vm.arguments(base + ["-m", "8", "--mac", mac])
+        self.assertEqual((args.memory, args.mac), (8, mac))
+        for flags in (["-r", "8"], ["-m", mac], ["-m", "0"], ["--memory", "1.5"]):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    vm.arguments(base + flags)
+                self.assertEqual(error.exception.code, 2)
+
     def test_dry_run(self):
         def fake(*cmd):
             return {
