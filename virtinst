@@ -215,45 +215,127 @@ def positive(value):
 
 
 def arguments(argv):
-    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    p.add_argument(
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  %(prog)s -L -v
+  %(prog)s -L rocky9 -v
+  %(prog)s -n ubt24 -i ubuntu24.04
+  %(prog)s -n lab -i rocky9.4 --disk ost1,32 --share ~/srcs:srcs --dry-run
+
+To mount the example share inside the guest:
+  sudo mount -t virtiofs srcs /mnt
+
+The guest can modify shared files. Only share directories you trust it to write.""",
+    )
+    listing = p.add_argument_group("Image catalog")
+    listing.add_argument(
         "-L",
         "--list",
         nargs="?",
         const="",
         metavar="FILTER",
-        help="ubuntu, rocky, rocky9, ol or leap",
+        help="List current images. Filter by ubuntu, rocky, ol or leap. "
+        "Use rocky9 to include archived Rocky 9 releases.",
     )
-    p.add_argument("--verbose", action="store_true", help="show image URLs")
-    p.add_argument("-n", "--name")
-    p.add_argument("-i", "--image", help="preset, URL or local disk")
-    p.add_argument("-o", "--osinfo")
+    listing.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Include download URLs in the image list.",
+    )
+    p.add_argument("-n", "--name", help="VM name and guest hostname (required).")
+    p.add_argument(
+        "-i", "--image", help="Preset from -L, image URL or local disk (required)."
+    )
+    p.add_argument(
+        "-o", "--osinfo", help="Override the preset OS variant (fallback: linux2024)."
+    )
     p.add_argument(
         "-u",
         "--user-data",
         type=Path,
         default=Path(__file__).resolve().with_name("user-data.yaml"),
+        help="Cloud-init configuration (default: %(default)s).",
     )
     p.add_argument(
-        "-r", "--memory", type=positive, default=16384, help="MiB (default 16384)"
+        "-r",
+        "--memory",
+        type=positive,
+        default=16384,
+        metavar="MiB",
+        help="Guest memory (default: %(default)s MiB).",
     )
-    p.add_argument("-c", "--cpus", type=positive, default=8)
     p.add_argument(
-        "-s", "--size", type=positive, default=128, help="root disk GiB (default 128)"
+        "-c",
+        "--cpus",
+        type=positive,
+        default=8,
+        metavar="N",
+        help="Virtual CPUs (default: %(default)s).",
     )
-    p.add_argument("-b", "--bridge")
-    p.add_argument("-m", "--mac")
-    p.add_argument("-U", "--uefi", action="store_true", help="UEFI without Secure Boot")
-    p.add_argument("-a", "--autostart", action="store_true")
-    p.add_argument("-d", "--debug", action="store_true")
-    p.add_argument("--disk", action="append", default=[], metavar="LABEL,GiB")
-    p.add_argument("--share", action="append", default=[], metavar="DIR:TAG")
-    p.add_argument("--sha256", type=str.lower, help="required for custom URLs")
+    p.add_argument(
+        "-s",
+        "--size",
+        type=positive,
+        default=128,
+        metavar="GiB",
+        help="Root disk size (default: %(default)s GiB).",
+    )
+    p.add_argument(
+        "-b",
+        "--bridge",
+        help="Use a host bridge instead of libvirt's 'default' network.",
+    )
+    p.add_argument(
+        "-m", "--mac", help="Guest MAC address (default: automatically assigned)."
+    )
+    p.add_argument(
+        "-U",
+        "--uefi",
+        action="store_true",
+        help="Use UEFI without Secure Boot (default for Rocky 10, BIOS otherwise).",
+    )
+    p.add_argument(
+        "-a",
+        "--autostart",
+        action="store_true",
+        help="Start the VM on host boot (default: off).",
+    )
+    p.add_argument(
+        "-d",
+        "--debug",
+        action="store_true",
+        help="Print the virt-install command before running it.",
+    )
+    p.add_argument(
+        "--disk",
+        action="append",
+        default=[],
+        metavar="LABEL,GiB",
+        help="Add a sparse raw disk. LABEL is its serial, e.g. ost1,32 for 32 GiB. Repeat for more disks.",
+    )
+    p.add_argument(
+        "--share",
+        action="append",
+        default=[],
+        metavar="DIR:TAG",
+        help="Expose host directory DIR via virtiofs on every boot. TAG is the guest mount tag, not a path. Repeat for more shares.",
+    )
+    p.add_argument(
+        "--sha256",
+        type=str.lower,
+        help="Expected image digest (required for custom URLs, automatic for presets).",
+    )
     p.add_argument(
         "--dry-run",
         action="store_true",
-        help="check inputs and print the plan without creating anything",
+        help="Check inputs and print the plan without downloading a disk or creating a VM.",
     )
+    # -L takes an optional filter, so argparse would treat -Lv as -L v.
+    argv = ["-vL" if arg == "-Lv" else arg for arg in argv]
     args = p.parse_args(argv)
     if args.list is not None:
         return args
@@ -477,40 +559,43 @@ def wait_for_ip(name):
     )
 
 
-def update_ssh_config(host, ip):
-    directory = Path.home() / ".ssh"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    directory.chmod(0o700)
-    config = directory / "config"
-    block = f"Host {host}\n    HostName {ip}\n"
-    lines = config.read_text().splitlines() if config.is_file() else []
-    result = []
-    skip = added = False
-    for line in lines:
-        fields = line.split()
-        if len(fields) >= 2 and fields[0].lower() in ("host", "match"):
-            single = fields[0].lower() == "host" and len(fields) == 2
-            skip = single and fields[1] == host
-            if single and fields[1] in (host, "*") and not added:
-                result.append(block)
-                added = True
-        if not skip:
-            result.append(line + "\n")
-    if not added:
-        result.append(block)
-    with tempfile.TemporaryDirectory(dir=directory) as work:
+def write_ssh_file(path, content):
+    with tempfile.TemporaryDirectory(dir=path.parent) as work:
         tmp = Path(work) / "config"
-        tmp.write_text("".join(result))
+        tmp.write_bytes(content)
         tmp.chmod(0o600)
-        tmp.replace(config)
-    known = directory / "known_hosts"
-    if known.is_file():
-        for entry in (ip, host):
-            subprocess.run(
-                ["ssh-keygen", "-R", entry, "-f", known],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+        tmp.replace(path)
+
+
+def update_ssh_config(host, ip):
+    ssh = Path.home() / ".ssh"
+    ssh.mkdir(mode=0o700, exist_ok=True)
+    guests = ssh / "kvm.d"
+    guests.mkdir(mode=0o700, exist_ok=True)
+    config = ssh / "config"
+    original = config.read_bytes() if config.exists() else b""
+    # Only a global Include applies to every guest.
+    patterns = {"kvm.d/*.conf", "~/.ssh/kvm.d/*.conf", str(guests / "*.conf")}
+    included = False
+    for line in original.splitlines():
+        directive = re.match(rb"\s*(Host|Match|Include)(?:\s*=\s*|\s+)(.*)", line, re.I)
+        if not directive:
+            continue
+        if directive[1].lower() != b"include":
+            break
+        if patterns.intersection(shlex.split(os.fsdecode(directive[2]), comments=True)):
+            included = True
+            break
+
+    if not included:
+        if config.is_symlink():
+            raise ValueError(
+                f"Add Include ~/.ssh/kvm.d/*.conf to {config} manually (symlink)"
             )
+        write_ssh_file(config, b"Include ~/.ssh/kvm.d/*.conf\n" + original)
+
+    block = f"Host {host}\n    HostName {ip}\n    StrictHostKeyChecking accept-new\n"
+    write_ssh_file(guests / f"{host}.conf", block.encode())
 
 
 def main(argv):

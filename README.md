@@ -1,6 +1,6 @@
 # virtinst
 
-Create standalone KVM guests in the active `default` directory pool on `qemu:///system` from official cloud images (Ubuntu, Rocky Linux, Oracle Linux, openSUSE Leap, etc.) using `virt-install` and `cloud-init`. Once the VM gets a DHCP IP, its `Host <name>` entry is automatically added to (or updated in) `~/.ssh/config`.
+Create standalone KVM guests in the active `default` directory pool on `qemu:///system` from official cloud images (Ubuntu, Rocky Linux, Oracle Linux, openSUSE Leap, etc.) using `virt-install` and `cloud-init`.
 
 ## Setup
 
@@ -12,11 +12,18 @@ Copy the template once and edit the usernames and `ssh_authorized_keys` in `user
 cp -n user-data.yaml.example user-data.yaml
 ```
 
+## SSH aliases
+
+Once the VM gets an IPv4 address, `virtinst` writes `~/.ssh/kvm.d/<name>.conf` for the user who ran it. It creates the directory and adds `Include ~/.ssh/kvm.d/*.conf` at the top of `~/.ssh/config` if needed. You can then run `ssh <name>`.
+
+Keep custom options such as `User` in the main config. Generated aliases use `StrictHostKeyChecking accept-new`. SSH saves the first key without prompting and refuses changed keys. Recreating a VM replaces its file without removing saved host keys.
+
 ## Usage
 
 ```bash
 ./virtinst -L                    # Show current releases
-./virtinst -L rocky --verbose    # Include download URLs
+./virtinst -L -v                 # Include download URLs (-Lv also works)
+./virtinst -L rocky -v           # Show only Rocky images and URLs
 ./virtinst -L rocky9             # Include archived point releases
 ./virtinst -n ubt24 -i ubuntu24.04
 ./virtinst -n rocky10 -i rocky10 -s 64 -r 8192 -c 4
@@ -127,5 +134,5 @@ virsh undefine <vm> --remove-all-storage --nvram --managed-save --snapshots-meta
 
 If the VM has an attached ISO or extra disk you want to keep, replace `--remove-all-storage` with `--storage vda` (naming only the target(s) to delete).
 
-Optional SSH cleanup: remove the `Host <vm>` block from `~/.ssh/config` and clear the old host key with `ssh-keygen -R <ip>`.
+Optional SSH cleanup: remove `~/.ssh/kvm.d/<vm>.conf`. Keep the shared `Include` directive.
 

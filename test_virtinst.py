@@ -35,6 +35,15 @@ class ProvisionTest(unittest.TestCase):
             True,
         )
 
+    def test_catalog_urls(self):
+        for flags in ("-L", "-L -v", "-Lv", "-L rocky -v", "-L --verbose"):
+            with self.subTest(flags=flags), patch.object(
+                vm, "catalog", return_value=[self.img]
+            ), contextlib.redirect_stdout(io.StringIO()) as log:
+                vm.main(flags.split())
+                self.assertIn("rocky10", log.getvalue())
+                self.assertEqual(self.img.url in log.getvalue(), flags != "-L")
+
     def test_existing_disks(self):
         for name in ("lab.qcow2", "lab-ost.raw"):
             path = self.dir / name
@@ -161,14 +170,41 @@ class ProvisionTest(unittest.TestCase):
         with patch.object(vm.Path, "home", return_value=self.dir):
             vm.update_ssh_config("lab", "192.0.2.1")
             cfg = self.dir / ".ssh/config"
-            with cfg.open("a") as stream:
-                stream.write("host *\n    Port 22\n")
+            guests = cfg.parent / "kvm.d"
+            vm.update_ssh_config("other", "192.0.2.3")
+            vm.update_ssh_config("lab", "192.0.2.2")
+            self.assertEqual(cfg.read_text(), "Include ~/.ssh/kvm.d/*.conf\n")
+            self.assertEqual(
+                (guests / "lab.conf").read_text(),
+                "Host lab\n    HostName 192.0.2.2\n    StrictHostKeyChecking accept-new\n",
+            )
+            self.assertIn("192.0.2.3", (guests / "other.conf").read_text())
+            for file in (cfg, guests / "lab.conf"):
+                self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(guests.stat().st_mode & 0o777, 0o700)
+
+    def test_ssh_include_order(self):
+        cfg = self.dir / ".ssh/config"
+        cfg.parent.mkdir()
+        original = (
+            b"Host lab\n    User root\n    HostName 192.0.2.1\nhost *\n    Port 2222"
+        )
+        cfg.write_bytes(original)
+        with patch.object(vm.Path, "home", return_value=self.dir):
             vm.update_ssh_config("lab", "192.0.2.2")
             self.assertEqual(
-                cfg.read_text(),
-                "Host lab\n    HostName 192.0.2.2\nhost *\n    Port 22\n",
+                cfg.read_bytes(), b"Include ~/.ssh/kvm.d/*.conf\n" + original
             )
-            self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+            # ssh -F expands ~ using the actual account, not the test home.
+            cfg.write_text(
+                f'include "{cfg.parent}/kvm.d/*.conf" # guests\n' + original.decode()
+            )
+            before = cfg.read_bytes()
+            vm.update_ssh_config("lab", "192.0.2.3")
+            self.assertEqual(cfg.read_bytes(), before)
+            options = vm.output("ssh", "-G", "-T", "-F", cfg, "lab").splitlines()
+            for option in ("hostname 192.0.2.3", "user root", "port 2222"):
+                self.assertIn(option, options)
 
     @patch.object(vm.time, "sleep")
     def test_timeout(self, sleep):

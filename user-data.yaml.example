@@ -1,28 +1,74 @@
 #cloud-config
-# Copy to user-data.yaml, set your username(s), and add SSH public key(s)
-# under ssh_authorized_keys before running ./virtinst.
+# Copy this file to user-data.yaml. Set the username and add a public key
+# before the first boot. virtinst supplies the hostname from -n.
+# For a different guest profile, pass -u /path/to/profile.yaml.
 manage_etc_hosts: true
 
+# Use your host login name here so `ssh <vm>` works without a username.
+# Otherwise, use `ssh admin@<vm>`. This account has passwordless sudo.
 users:
   - name: admin
     shell: /bin/bash
     sudo: ALL=(ALL) NOPASSWD:ALL
     lock_passwd: true
+    # Delete [] and uncomment the list below. Paste one public key per line.
     ssh_authorized_keys: []
-    # Replace [] above with your SSH public key(s), e.g.:
-    # ssh_authorized_keys:
-    #   - ssh-ed25519 AAAA...
+      # - ssh-ed25519 REPLACE_WITH_PUBLIC_KEY laptop
+      # - ssh-ed25519 REPLACE_WITH_PUBLIC_KEY workstation
 
-  # Add additional users as needed:
+  # Optional second account without sudo. Give it its own public key.
   # - name: developer
   #   shell: /bin/bash
-  #   sudo: ALL=(ALL) NOPASSWD:ALL
   #   lock_passwd: true
   #   ssh_authorized_keys:
-  #     - ssh-ed25519 AAAA...
+  #     - ssh-ed25519 REPLACE_WITH_PUBLIC_KEY developer
 
+# Optional guest defaults. These settings affect the whole VM.
+# timezone: Etc/UTC
+# locale: en_US.UTF-8
+# ssh_pwauth: false
+# disable_root: true
+
+# Install packages on first boot. Check package names for your distro.
+# To keep the image's kernel for regression tests, avoid a full upgrade.
+# package_update: true
+# package_upgrade: false
 packages:
   - qemu-guest-agent
+  # - git
+  # - make
+  # - gcc
+  # - gdb
+  # - strace
+  # - fio
+  # - linux-tools-common    # Ubuntu
+  # - perf                  # Rocky Linux / Oracle Linux
 
+# Optional: install a script in the guest. Run it as `vm-info` after login.
+# write_files:
+#   - path: /usr/local/bin/vm-info
+#     owner: root:root
+#     permissions: '0755'
+#     content: |
+#       #!/bin/sh
+#       uname -r
+#       ip -brief address
+#       lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,SERIAL
+
+# Optional: mount a virtiofs share on every boot. Create the VM with
+# --share ~/srcs:srcs. The first field is the tag, not the host path.
+# nofail lets the guest boot even when the share is absent.
+# mounts:
+#   - [srcs, /mnt/srcs, virtiofs, 'defaults,nofail', '0', '0']
+
+# Run as root once, late in the first boot. Use list syntax for commands
+# that need no shell expansion. Do not put secrets in this file.
 runcmd:
-  - systemctl enable --now qemu-guest-agent
+  - [systemctl, enable, --now, qemu-guest-agent]
+  # - [mkdir, -p, /var/tmp/build]
+  # Inspect extra disks created with --disk mdt,8 --disk ost1,32.
+  # Match their serials before formatting anything. Device order can vary.
+  # - lsblk -o NAME,SIZE,TYPE,FSTYPE,SERIAL > /var/tmp/first-boot-disks.txt
+
+# Check provisioning inside the guest with `cloud-init status --long`.
+# For command output, see /var/log/cloud-init-output.log.
