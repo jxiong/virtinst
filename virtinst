@@ -1,136 +1,385 @@
 #!/bin/bash
 #
-# Based on file at: https://github.com/earlruby/create-vm
+# Create a standalone KVM VM from an official cloud image (Ubuntu, Rocky, etc.)
+# using virsh / virt-install and cloud-init.
 #
 
-#
-# '-l' option for 'LOCATION':
-#
-# Fedora https://download.fedoraproject.org/pub/fedora/linux/releases/35/Server/x86_64/os
-#
-# Debian https://ftp.us.debian.org/debian/dists/stable/main/installer-amd64/
-#
-# Ubuntu https://us.archive.ubuntu.com/ubuntu/dists/focal/main/installer-amd64/
-#
-# Suse   https://download.opensuse.org/pub/opensuse/distribution/leap/42.3/repo/oss/
-#
+set -euo pipefail
 
-HOSTNAME=
-LOCATION=
-KS_FQN=
-DEBUG=
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
+VM_IMAGE_DIR="/home/_kvm/images"
+DEFAULT_USER_DATA="${SCRIPT_DIR}/user-data.yaml"
+
+HOSTNAME=""
+IMAGE=""
+OSINFO=""
+USER_DATA="${DEFAULT_USER_DATA}"
 RAM=16384
 VCPUS=8
 DISKSIZE=128
-BRIDGE=virbr0
-
-VM_IMAGE_DIR=~/images
-MAC=0a:$(openssl rand -hex 5 | sed 's/\(..\)/\1:/g; s/:$//')
+BRIDGE=""
+NETWORK="default"
+MAC="52:54:00:$(openssl rand -hex 3 | sed 's/\(..\)/\1:/g; s/:$//')"
+AUTOSTART=0
+UEFI=0
+DEBUG=0
+LIST_ONLY=0
 
 usage() {
-cat << EOF
-usage: $0 options
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS]
 
-This script will take an .iso file created by revisor and generate a VM from it.
+Create a standalone KVM guest by downloading a cloud image directly into
+${VM_IMAGE_DIR}/<name>.qcow2, resizing it, and booting with cloud-init.
 
 OPTIONS:
-   -h      Show this message
-   -n      Host name (required)
-   -l      Location of the installer to use (required) (cdrom is not working)
-   -k      Full path and name of the Kickstart file to use (required)
-   -r      RAM in MB (defaults to ${RAM})
-   -c      Number of VCPUs (defaults to ${VCPUS})
-   -s      Amount of storage to allocate in GB (defaults to ${DISKSIZE})
-   -b      Bridge interface to use (defaults to ${BRIDGE})
-   -v      Verbose
-   -d      Debug mode
+  -L              List available cloud images (Ubuntu, Rocky, Oracle Linux, openSUSE Leap)
+  -n <name>       VM name / hostname (required)
+  -i <image>      Cloud image preset, HTTP(S) URL, or local image file (required)
+                  Presets: ubuntu22.04, ubuntu24.04, ubuntu26.04,
+                           rocky8, rocky9, rocky10,
+                           ol7, ol8, ol9, ol10,
+                           leap15.6, leap16.0
+  -o <osinfo>     libosinfo OS variant (auto-selected for presets; default: linux2024)
+  -u <file>       cloud-init user-data YAML (default: ${DEFAULT_USER_DATA})
+  -r <MiB>        Memory in MiB (default: ${RAM})
+  -c <vcpus>      Number of vCPUs (default: ${VCPUS})
+  -s <GiB>        Disk size in GiB (default: ${DISKSIZE})
+  -b <bridge>     Host bridge interface (default: libvirt network '${NETWORK}')
+  -m <mac>        MAC address (default: randomly generated 52:54:00:xx:xx:xx)
+  -U              Boot with UEFI firmware (--boot uefi)
+  -a              Enable VM autostart on host boot
+  -d              Debug mode (set -x)
+  -h              Show this message
+
+EXAMPLES:
+  $(basename "$0") -L
+  $(basename "$0") -n ubt24 -i ubuntu24.04
+  $(basename "$0") -n rocky9 -i rocky9 -s 64 -r 8192 -c 4
+  $(basename "$0") -n ol9 -i ol9
+  $(basename "$0") -n leap156 -i leap15.6
+  $(basename "$0") -n ubt24 -i https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img -o ubuntu24.04
 EOF
 }
 
-while getopts "h:n:l:k:r:c:s:b:m:v:d" option; do
-    case "${option}" in
-        h)
-            usage
-            exit 0
+resolve_ol_url() {
+    local major="$1"
+    local url
+    url=$(curl -fsSL "https://yum.oracle.com/oracle-linux-templates.html" \
+        | grep -oE "https://yum\.oracle\.com/templates/OracleLinux/OL${major}/u[0-9]+/x86_64/OL${major}U[0-9]+_x86_64-kvm-b[0-9]+\.qcow2" \
+        | sort -Vu | tail -n 1 || true)
+    if [[ -z "${url}" ]]; then
+        echo "ERROR: Could not resolve latest Oracle Linux ${major} KVM image URL from yum.oracle.com" >&2
+        exit 1
+    fi
+    echo "${url}"
+}
+
+list_images() {
+    echo "=== Ubuntu (supported amd64 cloud images) ==="
+    curl -fsSL https://cloud-images.ubuntu.com/releases/streams/v1/com.ubuntu.cloud:released:download.json \
+        | jq -r '
+            .products[]
+            | select(.arch == "amd64" and .supported == true)
+            | . as $p
+            | (.versions | to_entries | max_by(.key)) as $v
+            | select($v.value.items["disk1.img"] != null)
+            | "ubuntu\($p.version)\t\($p.release)\thttps://cloud-images.ubuntu.com/\($v.value.items["disk1.img"].path | sub("^server/"; ""))"
+          ' | sort -V
+
+    echo
+    echo "=== Rocky Linux (x86_64 GenericCloud-Base) ==="
+    local ver
+    for ver in 8 9 10; do
+        curl -fsSL "https://dl.rockylinux.org/pub/rocky/${ver}/images/x86_64/CHECKSUM" \
+            | awk -v v="$ver" '/^SHA256 \(Rocky-.*GenericCloud-Base\.latest\.x86_64\.qcow2\)/ {
+                gsub(/[()]/, "", $2);
+                printf "rocky%s\tlatest\thttps://dl.rockylinux.org/pub/rocky/%s/images/x86_64/%s\n", v, v, $2
+              }'
+    done
+
+    echo
+    echo "=== Oracle Linux (x86_64 KVM cloud images) ==="
+    curl -fsSL "https://yum.oracle.com/oracle-linux-templates.html" \
+        | grep -oE 'https://yum\.oracle\.com/templates/OracleLinux/OL(7|8|9|10)/u[0-9]+/x86_64/OL[0-9]+U[0-9]+_x86_64-kvm-b[0-9]+\.qcow2' \
+        | sort -Vu \
+        | awk -F/ '{ver=$6; sub(/^OL/, "ol", ver); print ver "\t" $7 "\t" $0}'
+
+    echo
+    echo "=== openSUSE Leap (x86_64 Minimal-VM Cloud) ==="
+    local leap_ver leap_file leap_url
+    for leap_ver in 15.6 16.0; do
+        if [[ "${leap_ver}" == "15.6" ]]; then
+            leap_file="openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2"
+        else
+            leap_file="Leap-${leap_ver}-Minimal-VM.x86_64-Cloud.qcow2"
+        fi
+        leap_url="https://download.opensuse.org/distribution/leap/${leap_ver}/appliances/${leap_file}"
+        if curl -fsSIL -o /dev/null "${leap_url}" 2>/dev/null; then
+            printf "leap%s\tlatest\t%s\n" "${leap_ver}" "${leap_url}"
+        fi
+    done
+}
+
+update_ssh_config() {
+    local host="$1" ip="$2"
+    local ssh_dir="${HOME}/.ssh"
+    local ssh_config="${ssh_dir}/config"
+    local src="${ssh_config}" tmp
+
+    mkdir -p "${ssh_dir}" && chmod 700 "${ssh_dir}"
+    [[ -f "${src}" ]] || src="/dev/null"
+
+    tmp=$(mktemp "${ssh_dir}/.config.XXXXXX")
+    chmod 600 "${tmp}"
+
+    if ! awk -v host="${host}" -v ip="${ip}" '
+        function emit() { printf "Host %s\n    HostName %s\n", host, ip; added = 1 }
+        /^[[:space:]]*([Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])[[:space:]]+/ {
+            skip = 0
+            if (tolower($1) == "host" && NF == 2 && $2 == host) {
+                if (!added) emit()
+                skip = 1
+                next
+            }
+            if (tolower($1) == "host" && NF == 2 && $2 == "*" && !added)
+                emit()
+        }
+        !skip { print }
+        END { if (!added) emit() }
+    ' "${src}" > "${tmp}"; then
+        rm -f "${tmp}"
+        return 1
+    fi
+
+    mv "${tmp}" "${ssh_config}"
+
+    if [[ -f "${ssh_dir}/known_hosts" ]]; then
+        ssh-keygen -R "${ip}" -f "${ssh_dir}/known_hosts" >/dev/null 2>&1 || true
+        ssh-keygen -R "${host}" -f "${ssh_dir}/known_hosts" >/dev/null 2>&1 || true
+    fi
+}
+
+resolve_image() {
+    local spec="$1"
+    case "${spec}" in
+        ubuntu22.04|jammy)
+            IMAGE_SRC="https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img"
+            : "${OSINFO:=ubuntu22.04}"
             ;;
-        n) HOSTNAME=${OPTARG};;
-        l) LOCATION=${OPTARG};;
-        k) KS_FQN=${OPTARG};;
-        r) RAM=${OPTARG};;
-        c) VCPUS=${OPTARG};;
-        s) DISKSIZE=${OPTARG};;
-        b) BRIDGE=${OPTARG};;
-        m) MAC=${OPTARG};;
-        d) DEBUG=1;;
+        ubuntu24.04|noble)
+            IMAGE_SRC="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
+            : "${OSINFO:=ubuntu24.04}"
+            ;;
+        ubuntu26.04|resolute)
+            IMAGE_SRC="https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64.img"
+            : "${OSINFO:=ubuntu-lts-latest}"
+            ;;
+        rocky8)
+            IMAGE_SRC="https://dl.rockylinux.org/pub/rocky/8/images/x86_64/Rocky-8-GenericCloud-Base.latest.x86_64.qcow2"
+            : "${OSINFO:=rocky8}"
+            ;;
+        rocky9)
+            IMAGE_SRC="https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2"
+            : "${OSINFO:=rocky9}"
+            ;;
+        rocky10)
+            IMAGE_SRC="https://dl.rockylinux.org/pub/rocky/10/images/x86_64/Rocky-10-GenericCloud-Base.latest.x86_64.qcow2"
+            : "${OSINFO:=rhel10-unknown}"
+            ;;
+        ol7)
+            IMAGE_SRC=$(resolve_ol_url 7)
+            : "${OSINFO:=ol7.9}"
+            ;;
+        ol8)
+            IMAGE_SRC=$(resolve_ol_url 8)
+            : "${OSINFO:=ol8.10}"
+            ;;
+        ol9)
+            IMAGE_SRC=$(resolve_ol_url 9)
+            : "${OSINFO:=ol9-unknown}"
+            ;;
+        ol10)
+            IMAGE_SRC=$(resolve_ol_url 10)
+            : "${OSINFO:=rhel10-unknown}"
+            ;;
+        leap15.6|opensuse15.6)
+            IMAGE_SRC="https://download.opensuse.org/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2"
+            : "${OSINFO:=opensuse15.6}"
+            ;;
+        leap16.0|opensuse16.0)
+            IMAGE_SRC="https://download.opensuse.org/distribution/leap/16.0/appliances/Leap-16.0-Minimal-VM.x86_64-Cloud.qcow2"
+            : "${OSINFO:=opensuse-unknown}"
+            ;;
+        http://*|https://*)
+            IMAGE_SRC="${spec}"
+            : "${OSINFO:=linux2024}"
+            ;;
+        *)
+            if [[ -f "${spec}" ]]; then
+                IMAGE_SRC="${spec}"
+                : "${OSINFO:=linux2024}"
+            else
+                echo "ERROR: Unknown image preset or missing file: ${spec}" >&2
+                echo "Run '$(basename "$0") -L' to list available images." >&2
+                exit 1
+            fi
+            ;;
+    esac
+}
+
+while getopts "hLn:i:o:u:r:c:s:b:m:Uad" option; do
+    case "${option}" in
+        h) usage; exit 0 ;;
+        L) LIST_ONLY=1 ;;
+        n) HOSTNAME="${OPTARG}" ;;
+        i) IMAGE="${OPTARG}" ;;
+        o) OSINFO="${OPTARG}" ;;
+        u) USER_DATA="${OPTARG}" ;;
+        r) RAM="${OPTARG}" ;;
+        c) VCPUS="${OPTARG}" ;;
+        s) DISKSIZE="${OPTARG}" ;;
+        b) BRIDGE="${OPTARG}" ;;
+        m) MAC="${OPTARG}" ;;
+        U) UEFI=1 ;;
+        a) AUTOSTART=1 ;;
+        d) DEBUG=1 ;;
+        *) usage >&2; exit 1 ;;
     esac
 done
 
-[[ -z $HOSTNAME ]] && {
-    echo "ERROR: Host name is required"
-    usage
+if [[ "${LIST_ONLY}" -eq 1 ]]; then
+    list_images
+    exit 0
+fi
+
+[[ "${DEBUG}" -eq 1 ]] && set -x
+
+if [[ -z "${HOSTNAME}" ]]; then
+    echo "ERROR: VM name (-n) is required" >&2
+    usage >&2
     exit 1
-}
+fi
 
-[[ -z $LOCATION ]] && {
-    echo "ERROR: ISO file name or http url is required"
-    usage
+if [[ -z "${IMAGE}" ]]; then
+    echo "ERROR: Cloud image (-i) is required" >&2
+    usage >&2
     exit 1
-}
+fi
 
-[[ -z $KS_FQN ]] && {
-    echo "ERROR: KS file is not found"
-    usage
+if [[ ! -f "${USER_DATA}" ]]; then
+    echo "ERROR: user-data file not found: ${USER_DATA}" >&2
     exit 1
-}
+fi
 
-[[ ! -f $KS_FQN ]] && {
-    echo "ERROR: $KS_FQN file not found"
-    usage
+# Guard against booting a VM with locked passwords and zero SSH keys
+if ! grep -Eq '^[[:space:]]*-[[:space:]]*(ssh-(rsa|ed25519)|ecdsa-sha2-|sk-ssh-)' "${USER_DATA}" \
+   && ! grep -Eq '^[[:space:]]*(lock_passwd:[[:space:]]*false|chpasswd:)' "${USER_DATA}"; then
+    echo "ERROR: No SSH public key (and no unlocked password) found in ${USER_DATA}" >&2
+    echo "Add at least one public key under ssh_authorized_keys before creating the VM." >&2
     exit 1
+fi
+
+resolve_image "${IMAGE}"
+
+DISK="${VM_IMAGE_DIR}/${HOSTNAME}.qcow2"
+TMP_DISK="${DISK}.part"
+META_DATA=""
+
+cleanup() {
+    [[ -n "${META_DATA}" && -f "${META_DATA}" ]] && rm -f "${META_DATA}"
+    [[ -f "${TMP_DISK}" ]] && rm -f "${TMP_DISK}"
 }
-KS_FILE=$(basename "$KS_FQN")
+trap cleanup EXIT
 
-mkdir -p $VM_IMAGE_DIR
+if virsh --connect qemu:///system dominfo "${HOSTNAME}" >/dev/null 2>&1; then
+    echo "ERROR: VM '${HOSTNAME}' already exists in libvirt" >&2
+    exit 1
+fi
 
-[[ -n "$DEBUG" ]] && set -xv
+if [[ -e "${DISK}" ]]; then
+    echo "ERROR: Disk image already exists: ${DISK}" >&2
+    exit 1
+fi
 
-virt-install \
-    --connect=qemu:///system \
-    --name="${HOSTNAME}" \
-    --bridge="${BRIDGE}" \
-    --mac="${MAC}" \
-    --disk="${VM_IMAGE_DIR}/${HOSTNAME}.img,bus=virtio,size=${DISKSIZE}" \
-    --ram="${RAM}" \
-    --vcpus="${VCPUS}" \
-    --autostart \
-    --arch=x86_64 \
-    --virt-type=kvm \
-    --check-cpu \
-    --os-type=generic \
-    --force \
-    --watchdog=default \
-    --noautoconsole \
-    --extra-args="ks=file:/${KS_FILE} console=tty0 console=ttyS0,115200n8 serial" \
-    --initrd-inject="${KS_FQN}" \
-    --graphics=none \
-    --location="${LOCATION}"
+if [[ "${IMAGE_SRC}" == http://* || "${IMAGE_SRC}" == https://* ]]; then
+    echo "Downloading ${IMAGE_SRC} -> ${DISK} ..."
+    curl -fL --progress-bar -o "${TMP_DISK}" "${IMAGE_SRC}"
+else
+    echo "Copying ${IMAGE_SRC} -> ${DISK} ..."
+    cp --sparse=auto "${IMAGE_SRC}" "${TMP_DISK}"
+fi
 
-[[ -n "$DEBUG" ]] && {
-    set +xv
+IMG_FMT=$(qemu-img info --output=json "${TMP_DISK}" | jq -r '.format')
+if [[ "${IMG_FMT}" == "qcow2" ]]; then
+    mv "${TMP_DISK}" "${DISK}"
+else
+    echo "Converting image (${IMG_FMT} -> qcow2) ..."
+    qemu-img convert -f "${IMG_FMT}" -O qcow2 "${TMP_DISK}" "${DISK}"
+    rm -f "${TMP_DISK}"
+fi
 
-    # Connect to the console and watch the install
-    virsh console "${HOSTNAME}"
-    while [ "running" = "$(virsh domstate ${HOSTNAME})" ]; do sleep 0.1; done
-    virsh start "${HOSTNAME}"
-}
+echo "Resizing ${DISK} to ${DISKSIZE}G ..."
+qemu-img resize "${DISK}" "${DISKSIZE}G"
 
-while :; do
-    ip=$(arp -a | grep $MAC | awk '{ print $2 }' | sed 's/[()]//g')
-    [ -z "${ip}" ] || break
-    sleep 1
+META_DATA=$(mktemp /tmp/virtinst-meta-XXXXXX.yaml)
+cat > "${META_DATA}" <<EOF
+instance-id: ${HOSTNAME}
+local-hostname: ${HOSTNAME}
+EOF
+
+if [[ -n "${BRIDGE}" ]]; then
+    NET_ARG="bridge=${BRIDGE},model=virtio,mac=${MAC}"
+else
+    NET_ARG="network=${NETWORK},model=virtio,mac=${MAC}"
+fi
+
+VI_ARGS=(
+    --connect qemu:///system
+    --name "${HOSTNAME}"
+    --osinfo "${OSINFO}"
+    --memory "${RAM}"
+    --memorybacking source.type=memfd,access.mode=shared
+    --vcpus "${VCPUS}"
+    --disk "path=${DISK},bus=virtio,format=qcow2,discard=unmap"
+    --network "${NET_ARG}"
+    --arch x86_64
+    --virt-type kvm
+    --watchdog default
+    --import
+    --cloud-init "user-data=${USER_DATA},meta-data=${META_DATA}"
+    --graphics none
+    --noautoconsole
+)
+[[ "${AUTOSTART}" -eq 1 ]] && VI_ARGS+=(--autostart)
+[[ "${UEFI}" -eq 1 ]] && VI_ARGS+=(--boot uefi)
+
+echo "Creating VM '${HOSTNAME}' (osinfo=${OSINFO}, ram=${RAM}M, vcpus=${VCPUS}, disk=${DISKSIZE}G) ..."
+virt-install "${VI_ARGS[@]}"
+
+virsh --connect qemu:///system pool-refresh default >/dev/null 2>&1 || true
+
+echo "Waiting for '${HOSTNAME}' to obtain an IP address (Ctrl+C to skip) ..."
+IP=""
+for _ in $(seq 1 90); do
+    IP=$(virsh --connect qemu:///system domifaddr "${HOSTNAME}" --source lease 2>/dev/null \
+        | awk '/ipv4/ {sub(/\/.*/, "", $4); print $4; exit}' || true)
+    if [[ -z "${IP}" ]]; then
+        IP=$(virsh --connect qemu:///system domifaddr "${HOSTNAME}" --source arp 2>/dev/null \
+            | awk '/ipv4/ {sub(/\/.*/, "", $4); print $4; exit}' || true)
+    fi
+    [[ -n "${IP}" ]] && break
+    sleep 2
 done
 
-echo "Use 'ssh jxiong@${ip}' to log into the host"
-
-exit 0
+if [[ -n "${IP}" ]]; then
+    update_ssh_config "${HOSTNAME}" "${IP}"
+    echo "VM '${HOSTNAME}' is up at ${IP} (updated ~/.ssh/config)"
+    echo "  SSH:     ssh ${HOSTNAME}"
+    echo "  Console: virsh console ${HOSTNAME}"
+else
+    echo "Timed out waiting for DHCP IP; inspect with:"
+    echo "  virsh console ${HOSTNAME}"
+    echo "  virsh domifaddr ${HOSTNAME} --source lease"
+fi

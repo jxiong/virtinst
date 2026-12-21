@@ -1,0 +1,28 @@
+#cloud-config
+# Copy to user-data.yaml, set your username(s), and add SSH public key(s)
+# under ssh_authorized_keys before running ./virtinst.
+manage_etc_hosts: true
+
+users:
+  - name: admin
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: true
+    ssh_authorized_keys: []
+    # Replace [] above with your SSH public key(s), e.g.:
+    # ssh_authorized_keys:
+    #   - ssh-ed25519 AAAA...
+
+  # Add additional users as needed:
+  # - name: developer
+  #   shell: /bin/bash
+  #   sudo: ALL=(ALL) NOPASSWD:ALL
+  #   lock_passwd: true
+  #   ssh_authorized_keys:
+  #     - ssh-ed25519 AAAA...
+
+packages:
+  - qemu-guest-agent
+
+runcmd:
+  - systemctl enable --now qemu-guest-agent
