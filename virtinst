@@ -1,385 +1,591 @@
-#!/bin/bash
-#
-# Create a standalone KVM VM from an official cloud image (Ubuntu, Rocky, etc.)
-# using virsh / virt-install and cloud-init.
-#
+#!/usr/bin/env python3
+"""Provision standalone KVM guests with virt-install and cloud-init."""
 
-set -euo pipefail
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import NamedTuple
+from urllib.error import HTTPError
+from urllib.request import urlopen
+import xml.etree.ElementTree as ET
 
-SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+import yaml
 
-VM_IMAGE_DIR="/home/_kvm/images"
-DEFAULT_USER_DATA="${SCRIPT_DIR}/user-data.yaml"
-
-HOSTNAME=""
-IMAGE=""
-OSINFO=""
-USER_DATA="${DEFAULT_USER_DATA}"
-RAM=16384
-VCPUS=8
-DISKSIZE=128
-BRIDGE=""
-NETWORK="default"
-MAC="52:54:00:$(openssl rand -hex 3 | sed 's/\(..\)/\1:/g; s/:$//')"
-AUTOSTART=0
-UEFI=0
-DEBUG=0
-LIST_ONLY=0
-
-usage() {
-    cat <<EOF
-Usage: $(basename "$0") [OPTIONS]
-
-Create a standalone KVM guest by downloading a cloud image directly into
-${VM_IMAGE_DIR}/<name>.qcow2, resizing it, and booting with cloud-init.
-
-OPTIONS:
-  -L              List available cloud images (Ubuntu, Rocky, Oracle Linux, openSUSE Leap)
-  -n <name>       VM name / hostname (required)
-  -i <image>      Cloud image preset, HTTP(S) URL, or local image file (required)
-                  Presets: ubuntu22.04, ubuntu24.04, ubuntu26.04,
-                           rocky8, rocky9, rocky10,
-                           ol7, ol8, ol9, ol10,
-                           leap15.6, leap16.0
-  -o <osinfo>     libosinfo OS variant (auto-selected for presets; default: linux2024)
-  -u <file>       cloud-init user-data YAML (default: ${DEFAULT_USER_DATA})
-  -r <MiB>        Memory in MiB (default: ${RAM})
-  -c <vcpus>      Number of vCPUs (default: ${VCPUS})
-  -s <GiB>        Disk size in GiB (default: ${DISKSIZE})
-  -b <bridge>     Host bridge interface (default: libvirt network '${NETWORK}')
-  -m <mac>        MAC address (default: randomly generated 52:54:00:xx:xx:xx)
-  -U              Boot with UEFI firmware (--boot uefi)
-  -a              Enable VM autostart on host boot
-  -d              Debug mode (set -x)
-  -h              Show this message
-
-EXAMPLES:
-  $(basename "$0") -L
-  $(basename "$0") -n ubt24 -i ubuntu24.04
-  $(basename "$0") -n rocky9 -i rocky9 -s 64 -r 8192 -c 4
-  $(basename "$0") -n ol9 -i ol9
-  $(basename "$0") -n leap156 -i leap15.6
-  $(basename "$0") -n ubt24 -i https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img -o ubuntu24.04
-EOF
+URI = "qemu:///system"
+ROCKY = "https://dl.rockylinux.org"
+UBUNTU = "https://cloud-images.ubuntu.com"
+LEAP = "https://download.opensuse.org/distribution/leap"
+ALIASES = {
+    "jammy": "ubuntu22.04",
+    "noble": "ubuntu24.04",
+    "resolute": "ubuntu26.04",
+    "opensuse15.6": "leap15.6",
+    "opensuse16.0": "leap16.0",
 }
 
-resolve_ol_url() {
-    local major="$1"
-    local url
-    url=$(curl -fsSL "https://yum.oracle.com/oracle-linux-templates.html" \
-        | grep -oE "https://yum\.oracle\.com/templates/OracleLinux/OL${major}/u[0-9]+/x86_64/OL${major}U[0-9]+_x86_64-kvm-b[0-9]+\.qcow2" \
-        | sort -Vu | tail -n 1 || true)
-    if [[ -z "${url}" ]]; then
-        echo "ERROR: Could not resolve latest Oracle Linux ${major} KVM image URL from yum.oracle.com" >&2
-        exit 1
-    fi
-    echo "${url}"
-}
 
-list_images() {
-    echo "=== Ubuntu (supported amd64 cloud images) ==="
-    curl -fsSL https://cloud-images.ubuntu.com/releases/streams/v1/com.ubuntu.cloud:released:download.json \
-        | jq -r '
-            .products[]
-            | select(.arch == "amd64" and .supported == true)
-            | . as $p
-            | (.versions | to_entries | max_by(.key)) as $v
-            | select($v.value.items["disk1.img"] != null)
-            | "ubuntu\($p.version)\t\($p.release)\thttps://cloud-images.ubuntu.com/\($v.value.items["disk1.img"].path | sub("^server/"; ""))"
-          ' | sort -V
+class Image(NamedTuple):
+    name: str
+    version: str
+    url: str
+    digest: str
+    osinfo: str
+    uefi: bool = False
 
-    echo
-    echo "=== Rocky Linux (x86_64 GenericCloud-Base) ==="
-    local ver
-    for ver in 8 9 10; do
-        curl -fsSL "https://dl.rockylinux.org/pub/rocky/${ver}/images/x86_64/CHECKSUM" \
-            | awk -v v="$ver" '/^SHA256 \(Rocky-.*GenericCloud-Base\.latest\.x86_64\.qcow2\)/ {
-                gsub(/[()]/, "", $2);
-                printf "rocky%s\tlatest\thttps://dl.rockylinux.org/pub/rocky/%s/images/x86_64/%s\n", v, v, $2
-              }'
-    done
 
-    echo
-    echo "=== Oracle Linux (x86_64 KVM cloud images) ==="
-    curl -fsSL "https://yum.oracle.com/oracle-linux-templates.html" \
-        | grep -oE 'https://yum\.oracle\.com/templates/OracleLinux/OL(7|8|9|10)/u[0-9]+/x86_64/OL[0-9]+U[0-9]+_x86_64-kvm-b[0-9]+\.qcow2' \
-        | sort -Vu \
-        | awk -F/ '{ver=$6; sub(/^OL/, "ol", ver); print ver "\t" $7 "\t" $0}'
+def output(*cmd):
+    return subprocess.check_output(
+        cmd, text=True, env={**os.environ, "LC_ALL": "C"}
+    ).strip()
 
-    echo
-    echo "=== openSUSE Leap (x86_64 Minimal-VM Cloud) ==="
-    local leap_ver leap_file leap_url
-    for leap_ver in 15.6 16.0; do
-        if [[ "${leap_ver}" == "15.6" ]]; then
-            leap_file="openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2"
-        else
-            leap_file="Leap-${leap_ver}-Minimal-VM.x86_64-Cloud.qcow2"
-        fi
-        leap_url="https://download.opensuse.org/distribution/leap/${leap_ver}/appliances/${leap_file}"
-        if curl -fsSIL -o /dev/null "${leap_url}" 2>/dev/null; then
-            printf "leap%s\tlatest\t%s\n" "${leap_ver}" "${leap_url}"
-        fi
-    done
-}
 
-update_ssh_config() {
-    local host="$1" ip="$2"
-    local ssh_dir="${HOME}/.ssh"
-    local ssh_config="${ssh_dir}/config"
-    local src="${ssh_config}" tmp
+def virsh(*args):
+    return output("virsh", "-c", URI, *args)
 
-    mkdir -p "${ssh_dir}" && chmod 700 "${ssh_dir}"
-    [[ -f "${src}" ]] || src="/dev/null"
 
-    tmp=$(mktemp "${ssh_dir}/.config.XXXXXX")
-    chmod 600 "${tmp}"
+def fetch(url):
+    with urlopen(url, timeout=30) as response:
+        return response.read().decode()
 
-    if ! awk -v host="${host}" -v ip="${ip}" '
-        function emit() { printf "Host %s\n    HostName %s\n", host, ip; added = 1 }
-        /^[[:space:]]*([Hh][Oo][Ss][Tt]|[Mm][Aa][Tt][Cc][Hh])[[:space:]]+/ {
-            skip = 0
-            if (tolower($1) == "host" && NF == 2 && $2 == host) {
-                if (!added) emit()
-                skip = 1
-                next
-            }
-            if (tolower($1) == "host" && NF == 2 && $2 == "*" && !added)
-                emit()
-        }
-        !skip { print }
-        END { if (!added) emit() }
-    ' "${src}" > "${tmp}"; then
-        rm -f "${tmp}"
-        return 1
-    fi
 
-    mv "${tmp}" "${ssh_config}"
+def ubuntu_images():
+    catalog = json.loads(
+        fetch(f"{UBUNTU}/releases/streams/v1/com.ubuntu.cloud:released:download.json")
+    )
+    for product in catalog["products"].values():
+        if product["arch"] != "amd64" or not product.get("supported"):
+            continue
+        versions = product["versions"]
+        if not versions:
+            continue
+        disk = versions[max(versions)]["items"].get("disk1.img")
+        if disk:
+            name = "ubuntu" + product["version"]
+            path = disk["path"].removeprefix("server/")
+            yield Image(
+                name, product["version"], f"{UBUNTU}/{path}", disk["sha256"], name
+            )
 
-    if [[ -f "${ssh_dir}/known_hosts" ]]; then
-        ssh-keygen -R "${ip}" -f "${ssh_dir}/known_hosts" >/dev/null 2>&1 || true
-        ssh-keygen -R "${host}" -f "${ssh_dir}/known_hosts" >/dev/null 2>&1 || true
-    fi
-}
 
-resolve_image() {
-    local spec="$1"
-    case "${spec}" in
-        ubuntu22.04|jammy)
-            IMAGE_SRC="https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img"
-            : "${OSINFO:=ubuntu22.04}"
-            ;;
-        ubuntu24.04|noble)
-            IMAGE_SRC="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img"
-            : "${OSINFO:=ubuntu24.04}"
-            ;;
-        ubuntu26.04|resolute)
-            IMAGE_SRC="https://cloud-images.ubuntu.com/resolute/current/resolute-server-cloudimg-amd64.img"
-            : "${OSINFO:=ubuntu-lts-latest}"
-            ;;
-        rocky8)
-            IMAGE_SRC="https://dl.rockylinux.org/pub/rocky/8/images/x86_64/Rocky-8-GenericCloud-Base.latest.x86_64.qcow2"
-            : "${OSINFO:=rocky8}"
-            ;;
-        rocky9)
-            IMAGE_SRC="https://dl.rockylinux.org/pub/rocky/9/images/x86_64/Rocky-9-GenericCloud-Base.latest.x86_64.qcow2"
-            : "${OSINFO:=rocky9}"
-            ;;
-        rocky10)
-            IMAGE_SRC="https://dl.rockylinux.org/pub/rocky/10/images/x86_64/Rocky-10-GenericCloud-Base.latest.x86_64.qcow2"
-            : "${OSINFO:=rhel10-unknown}"
-            ;;
-        ol7)
-            IMAGE_SRC=$(resolve_ol_url 7)
-            : "${OSINFO:=ol7.9}"
-            ;;
-        ol8)
-            IMAGE_SRC=$(resolve_ol_url 8)
-            : "${OSINFO:=ol8.10}"
-            ;;
-        ol9)
-            IMAGE_SRC=$(resolve_ol_url 9)
-            : "${OSINFO:=ol9-unknown}"
-            ;;
-        ol10)
-            IMAGE_SRC=$(resolve_ol_url 10)
-            : "${OSINFO:=rhel10-unknown}"
-            ;;
-        leap15.6|opensuse15.6)
-            IMAGE_SRC="https://download.opensuse.org/distribution/leap/15.6/appliances/openSUSE-Leap-15.6-Minimal-VM.x86_64-Cloud.qcow2"
-            : "${OSINFO:=opensuse15.6}"
-            ;;
-        leap16.0|opensuse16.0)
-            IMAGE_SRC="https://download.opensuse.org/distribution/leap/16.0/appliances/Leap-16.0-Minimal-VM.x86_64-Cloud.qcow2"
-            : "${OSINFO:=opensuse-unknown}"
-            ;;
-        http://*|https://*)
-            IMAGE_SRC="${spec}"
-            : "${OSINFO:=linux2024}"
-            ;;
-        *)
-            if [[ -f "${spec}" ]]; then
-                IMAGE_SRC="${spec}"
-                : "${OSINFO:=linux2024}"
-            else
-                echo "ERROR: Unknown image preset or missing file: ${spec}" >&2
-                echo "Run '$(basename "$0") -L' to list available images." >&2
-                exit 1
-            fi
-            ;;
-    esac
-}
+def rocky_image(version):
+    major = version.split(".")[0]
+    for tree in ("pub", "vault"):
+        base = f"{ROCKY}/{tree}/rocky/{version}/images/x86_64"
+        try:
+            sums = fetch(base + "/CHECKSUM")
+        except HTTPError as exc:
+            if exc.code == 404:
+                exc.close()
+                continue
+            raise
+        hashes = dict(
+            re.findall(r"^SHA256 \(([^/)]+)\) = ([a-fA-F0-9]{64})", sums, re.M)
+        )
+        for kind in ("GenericCloud-Base", "GenericCloud"):
+            stem = f"Rocky-{major}-{kind}"
+            filename = stem + ".latest.x86_64.qcow2"
+            if filename not in hashes:
+                continue
+            digest = hashes[filename]
+            release = version
+            for file, checksum in hashes.items():
+                match = re.match(rf"{stem}-(\d+\.\d+)-", file)
+                if match and checksum == digest:
+                    release = match[1]
+                    break
+            if "." in version and release != version:
+                raise ValueError(f"Rocky {version} catalog points to {release}")
+            osinfo = "rhel10-unknown" if major == "10" else "rocky" + major
+            return Image(
+                "rocky" + version,
+                release,
+                f"{base}/{filename}",
+                digest,
+                osinfo,
+                major == "10",
+            )
+    raise ValueError(f"No checksummed Rocky {version} cloud image in pub or vault")
 
-while getopts "hLn:i:o:u:r:c:s:b:m:Uad" option; do
-    case "${option}" in
-        h) usage; exit 0 ;;
-        L) LIST_ONLY=1 ;;
-        n) HOSTNAME="${OPTARG}" ;;
-        i) IMAGE="${OPTARG}" ;;
-        o) OSINFO="${OPTARG}" ;;
-        u) USER_DATA="${OPTARG}" ;;
-        r) RAM="${OPTARG}" ;;
-        c) VCPUS="${OPTARG}" ;;
-        s) DISKSIZE="${OPTARG}" ;;
-        b) BRIDGE="${OPTARG}" ;;
-        m) MAC="${OPTARG}" ;;
-        U) UEFI=1 ;;
-        a) AUTOSTART=1 ;;
-        d) DEBUG=1 ;;
-        *) usage >&2; exit 1 ;;
-    esac
-done
 
-if [[ "${LIST_ONLY}" -eq 1 ]]; then
-    list_images
-    exit 0
-fi
+def oracle_images():
+    page = fetch("https://yum.oracle.com/oracle-linux-templates.html")
+    variants = {"7": "ol7.9", "8": "ol8.10", "9": "ol9-unknown", "10": "rhel10-unknown"}
+    for row in page.split("</tr>"):
+        link = re.search(
+            r"https://yum\.oracle\.com/templates/OracleLinux/OL(\d+)/u(\d+)/x86_64/OL\d+U\d+_x86_64-kvm-b\d+\.qcow2",
+            row,
+        )
+        if link and link[1] in variants:
+            digest = re.search(r'class="kvm-sha256">([0-9a-fA-F]{64})<', row)
+            if not digest:
+                raise ValueError(f"Missing SHA-256 for {link[0]}")
+            yield Image(
+                "ol" + link[1],
+                f"{link[1]}.{link[2]}",
+                link[0],
+                digest[1],
+                variants[link[1]],
+            )
 
-[[ "${DEBUG}" -eq 1 ]] && set -x
 
-if [[ -z "${HOSTNAME}" ]]; then
-    echo "ERROR: VM name (-n) is required" >&2
-    usage >&2
-    exit 1
-fi
+def leap_image(version):
+    prefix = "openSUSE-" if version == "15.6" else ""
+    file = f"{prefix}Leap-{version}-Minimal-VM.x86_64-Cloud.qcow2"
+    url = f"{LEAP}/{version}/appliances/{file}"
+    for line in fetch(url + ".sha256").splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[1].lstrip("*") == file:
+            variant = "opensuse15.6" if prefix else "opensuse-unknown"
+            return Image("leap" + version, version, url, fields[0], variant)
+    raise ValueError(f"Missing SHA-256 for {file}")
 
-if [[ -z "${IMAGE}" ]]; then
-    echo "ERROR: Cloud image (-i) is required" >&2
-    usage >&2
-    exit 1
-fi
 
-if [[ ! -f "${USER_DATA}" ]]; then
-    echo "ERROR: user-data file not found: ${USER_DATA}" >&2
-    exit 1
-fi
+def catalog(selector):
+    if selector in ("", "ubuntu") or re.fullmatch(r"ubuntu\d+\.\d+", selector):
+        yield from ubuntu_images()
+    if selector in ("", "rocky"):
+        for major in ("8", "9", "10"):
+            yield rocky_image(major)
+    elif re.fullmatch(r"rocky(8|9|10)(\.\d+)?", selector):
+        yield rocky_image(selector[5:])
+    if selector in ("", "ol", "oracle") or re.fullmatch("ol(7|8|9|10)", selector):
+        yield from oracle_images()
+    for version in ("15.6", "16.0"):
+        if selector in ("", "leap", "leap" + version):
+            yield leap_image(version)
 
-# Guard against booting a VM with locked passwords and zero SSH keys
-if ! grep -Eq '^[[:space:]]*-[[:space:]]*(ssh-(rsa|ed25519)|ecdsa-sha2-|sk-ssh-)' "${USER_DATA}" \
-   && ! grep -Eq '^[[:space:]]*(lock_passwd:[[:space:]]*false|chpasswd:)' "${USER_DATA}"; then
-    echo "ERROR: No SSH public key (and no unlocked password) found in ${USER_DATA}" >&2
-    echo "Add at least one public key under ssh_authorized_keys before creating the VM." >&2
-    exit 1
-fi
 
-resolve_image "${IMAGE}"
+def list_images(selector, verbose):
+    selector = ALIASES.get(selector, selector)
+    images = list(catalog(selector))
+    if re.fullmatch("rocky(8|9|10)", selector):
+        major = selector[5:]
+        index = fetch(f"{ROCKY}/vault/rocky/")
+        versions = set(re.findall(rf'href="({major}\.\d+)/"', index))
+        versions.add(images[0].version)
+        for version in sorted(versions, key=lambda v: int(v.split(".")[-1])):
+            try:
+                images.append(rocky_image(version))
+            except ValueError as exc:
+                print(exc, file=sys.stderr)
+    elif selector not in ("", "ubuntu", "rocky", "ol", "oracle", "leap"):
+        images = [img for img in images if img.name == selector]
+    if not images:
+        raise ValueError(f"No images for {selector}")
+    print(
+        f'{"IMAGE":16} {"VERSION":9} {"ARCH":9} FIRMWARE' + ("  URL" if verbose else "")
+    )
+    for img in images:
+        firmware = "UEFI" if img.uefi else "BIOS"
+        print(
+            f"{img.name:16} {img.version:9} x86_64    {firmware}"
+            + ("      " + img.url if verbose else "")
+        )
 
-DISK="${VM_IMAGE_DIR}/${HOSTNAME}.qcow2"
-TMP_DISK="${DISK}.part"
-META_DATA=""
 
-cleanup() {
-    [[ -n "${META_DATA}" && -f "${META_DATA}" ]] && rm -f "${META_DATA}"
-    [[ -f "${TMP_DISK}" ]] && rm -f "${TMP_DISK}"
-}
-trap cleanup EXIT
+def resolve(spec, checksum):
+    if spec.startswith(("https://", "http://")) or Path(spec).is_file():
+        if spec.startswith(("https://", "http://")) and not checksum:
+            raise ValueError("Custom image URLs require --sha256")
+        return Image("custom", "", spec, checksum or "", "linux2024")
+    name = ALIASES.get(spec, spec)
+    for img in catalog(name):
+        if img.name == name:
+            if not re.fullmatch("[0-9a-fA-F]{64}", img.digest):
+                raise ValueError(f"Invalid SHA-256 for {name}")
+            if checksum and checksum != img.digest.lower():
+                raise ValueError("Supplied SHA-256 differs from upstream")
+            return img
+    raise ValueError(f"Unknown image {spec}. See -L")
 
-if virsh --connect qemu:///system dominfo "${HOSTNAME}" >/dev/null 2>&1; then
-    echo "ERROR: VM '${HOSTNAME}' already exists in libvirt" >&2
-    exit 1
-fi
 
-if [[ -e "${DISK}" ]]; then
-    echo "ERROR: Disk image already exists: ${DISK}" >&2
-    exit 1
-fi
+def positive(value):
+    if not value.isdecimal() or int(value) < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return int(value)
 
-if [[ "${IMAGE_SRC}" == http://* || "${IMAGE_SRC}" == https://* ]]; then
-    echo "Downloading ${IMAGE_SRC} -> ${DISK} ..."
-    curl -fL --progress-bar -o "${TMP_DISK}" "${IMAGE_SRC}"
-else
-    echo "Copying ${IMAGE_SRC} -> ${DISK} ..."
-    cp --sparse=auto "${IMAGE_SRC}" "${TMP_DISK}"
-fi
 
-IMG_FMT=$(qemu-img info --output=json "${TMP_DISK}" | jq -r '.format')
-if [[ "${IMG_FMT}" == "qcow2" ]]; then
-    mv "${TMP_DISK}" "${DISK}"
-else
-    echo "Converting image (${IMG_FMT} -> qcow2) ..."
-    qemu-img convert -f "${IMG_FMT}" -O qcow2 "${TMP_DISK}" "${DISK}"
-    rm -f "${TMP_DISK}"
-fi
+def arguments(argv):
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument(
+        "-L",
+        "--list",
+        nargs="?",
+        const="",
+        metavar="FILTER",
+        help="ubuntu, rocky, rocky9, ol or leap",
+    )
+    p.add_argument("--verbose", action="store_true", help="show image URLs")
+    p.add_argument("-n", "--name")
+    p.add_argument("-i", "--image", help="preset, URL or local disk")
+    p.add_argument("-o", "--osinfo")
+    p.add_argument(
+        "-u",
+        "--user-data",
+        type=Path,
+        default=Path(__file__).resolve().with_name("user-data.yaml"),
+    )
+    p.add_argument(
+        "-r", "--memory", type=positive, default=16384, help="MiB (default 16384)"
+    )
+    p.add_argument("-c", "--cpus", type=positive, default=8)
+    p.add_argument(
+        "-s", "--size", type=positive, default=128, help="root disk GiB (default 128)"
+    )
+    p.add_argument("-b", "--bridge")
+    p.add_argument("-m", "--mac")
+    p.add_argument("-U", "--uefi", action="store_true", help="UEFI without Secure Boot")
+    p.add_argument("-a", "--autostart", action="store_true")
+    p.add_argument("-d", "--debug", action="store_true")
+    p.add_argument("--disk", action="append", default=[], metavar="LABEL,GiB")
+    p.add_argument("--share", action="append", default=[], metavar="DIR:TAG")
+    p.add_argument("--sha256", type=str.lower, help="required for custom URLs")
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="check inputs and print the plan without creating anything",
+    )
+    args = p.parse_args(argv)
+    if args.list is not None:
+        return args
+    if not args.name or not args.image:
+        p.error("provide --name and --image")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", args.name):
+        p.error("invalid VM name")
+    if args.sha256 and not re.fullmatch("[0-9a-f]{64}", args.sha256):
+        p.error("invalid SHA-256")
+    if args.mac and (
+        not re.fullmatch(r"(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", args.mac)
+        or int(args.mac[:2], 16) & 1
+    ):
+        p.error("invalid MAC address")
+    if args.bridge and not re.fullmatch(r"[\w.-]{1,15}", args.bridge):
+        p.error("invalid bridge")
+    return args
 
-echo "Resizing ${DISK} to ${DISKSIZE}G ..."
-qemu-img resize "${DISK}" "${DISKSIZE}G"
 
-META_DATA=$(mktemp /tmp/virtinst-meta-XXXXXX.yaml)
-cat > "${META_DATA}" <<EOF
-instance-id: ${HOSTNAME}
-local-hostname: ${HOSTNAME}
-EOF
+def validate_cloud(path):
+    data = yaml.safe_load(path.read_text())
+    if not isinstance(data, dict) or not isinstance(data.get("users", []), list):
+        raise ValueError("Expected cloud-config with a list of users")
+    for user in [data, *data.get("users", [])]:
+        if not isinstance(user, dict):
+            continue
+        keys = user.get("ssh_authorized_keys", [])
+        if isinstance(keys, list):
+            for key in keys:
+                if (
+                    isinstance(key, str)
+                    and "\n" not in key.strip()
+                    and subprocess.run(
+                        ["ssh-keygen", "-lf", "-"],
+                        input=key.strip() + "\n",
+                        text=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    ).returncode
+                    == 0
+                ):
+                    return
+        if user.get("lock_passwd") is False and any(
+            user.get(k) for k in ("passwd", "hashed_passwd", "plain_text_passwd")
+        ):
+            return
+    passwords = data.get("chpasswd")
+    if not isinstance(passwords, dict) or not (
+        passwords.get("users") or passwords.get("list")
+    ):
+        raise ValueError(f"Configure an SSH public key or password in {path}")
 
-if [[ -n "${BRIDGE}" ]]; then
-    NET_ARG="bridge=${BRIDGE},model=virtio,mac=${MAC}"
-else
-    NET_ARG="network=${NETWORK},model=virtio,mac=${MAC}"
-fi
 
-VI_ARGS=(
-    --connect qemu:///system
-    --name "${HOSTNAME}"
-    --osinfo "${OSINFO}"
-    --memory "${RAM}"
-    --memorybacking source.type=memfd,access.mode=shared
-    --vcpus "${VCPUS}"
-    --disk "path=${DISK},bus=virtio,format=qcow2,discard=unmap"
-    --network "${NET_ARG}"
-    --arch x86_64
-    --virt-type kvm
-    --watchdog default
-    --import
-    --cloud-init "user-data=${USER_DATA},meta-data=${META_DATA}"
-    --graphics none
-    --noautoconsole
-)
-[[ "${AUTOSTART}" -eq 1 ]] && VI_ARGS+=(--autostart)
-[[ "${UEFI}" -eq 1 ]] && VI_ARGS+=(--boot uefi)
+def pool_path():
+    if "default" not in virsh("pool-list", "--name").splitlines():
+        raise ValueError("The default storage pool is not active")
+    pool = ET.fromstring(virsh("pool-dumpxml", "default"))
+    directory = Path(pool.findtext("target/path") or "")
+    if (
+        pool.get("type") != "dir"
+        or not directory.is_absolute()
+        or not directory.is_dir()
+    ):
+        raise ValueError("Expected a local directory for the default pool")
+    if not os.access(directory, os.W_OK | os.X_OK):
+        raise ValueError(f"Cannot write to {directory}")
+    return directory
 
-echo "Creating VM '${HOSTNAME}' (osinfo=${OSINFO}, ram=${RAM}M, vcpus=${VCPUS}, disk=${DISKSIZE}G) ..."
-virt-install "${VI_ARGS[@]}"
 
-virsh --connect qemu:///system pool-refresh default >/dev/null 2>&1 || true
+def disk_plan(args, directory):
+    disks = {"": (directory / f"{args.name}.qcow2", args.size)}
+    for spec in args.disk:
+        label, _, size = spec.partition(",")
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,19}", label, re.ASCII)
+            or label in disks
+        ):
+            raise ValueError(f"Invalid or duplicate disk label: {label}")
+        disks[label] = (directory / f"{args.name}-{label}.raw", positive(size))
+    for path, _ in disks.values():
+        if os.path.lexists(path):
+            raise FileExistsError(f"Disk already exists: {path}. Resolve manually.")
+    return disks
 
-echo "Waiting for '${HOSTNAME}' to obtain an IP address (Ctrl+C to skip) ..."
-IP=""
-for _ in $(seq 1 90); do
-    IP=$(virsh --connect qemu:///system domifaddr "${HOSTNAME}" --source lease 2>/dev/null \
-        | awk '/ipv4/ {sub(/\/.*/, "", $4); print $4; exit}' || true)
-    if [[ -z "${IP}" ]]; then
-        IP=$(virsh --connect qemu:///system domifaddr "${HOSTNAME}" --source arp 2>/dev/null \
-            | awk '/ipv4/ {sub(/\/.*/, "", $4); print $4; exit}' || true)
-    fi
-    [[ -n "${IP}" ]] && break
-    sleep 2
-done
 
-if [[ -n "${IP}" ]]; then
-    update_ssh_config "${HOSTNAME}" "${IP}"
-    echo "VM '${HOSTNAME}' is up at ${IP} (updated ~/.ssh/config)"
-    echo "  SSH:     ssh ${HOSTNAME}"
-    echo "  Console: virsh console ${HOSTNAME}"
-else
-    echo "Timed out waiting for DHCP IP; inspect with:"
-    echo "  virsh console ${HOSTNAME}"
-    echo "  virsh domifaddr ${HOSTNAME} --source lease"
-fi
+def install_command(args, img, disks, metadata):
+    if any(
+        "," in str(path) for path in (args.user_data.resolve(), disks[""][0], metadata)
+    ):
+        raise ValueError("virt-install paths must not contain commas")
+    variants = set(re.split(r"[,\s]+", output("virt-install", "--osinfo", "list")))
+    osinfo = args.osinfo or (img.osinfo if img.osinfo in variants else "linux2024")
+    if osinfo not in variants:
+        raise ValueError(f"Unknown OS variant: {osinfo}")
+    network = f"bridge={args.bridge}" if args.bridge else "network=default"
+    if args.mac:
+        network += ",mac=" + args.mac
+    cmd = [
+        "virt-install",
+        "--connect",
+        URI,
+        "--name",
+        args.name,
+        "--osinfo",
+        osinfo,
+        "--memory",
+        str(args.memory),
+        "--memorybacking",
+        "source.type=memfd,access.mode=shared",
+        "--vcpus",
+        str(args.cpus),
+        "--network",
+        network + ",model=virtio",
+        "--arch",
+        "x86_64",
+        "--virt-type",
+        "kvm",
+        "--watchdog",
+        "default",
+        "--import",
+        "--graphics",
+        "none",
+        "--noautoconsole",
+        "--cloud-init",
+        f"user-data={args.user_data.resolve()},meta-data={metadata}",
+    ]
+    for label, (path, _) in disks.items():
+        fmt = f"raw,serial={label}" if label else "qcow2"
+        cmd += ["--disk", f"path={path},bus=virtio,format={fmt},discard=unmap"]
+    tags = set()
+    for spec in args.share:
+        folder, _, tag = spec.rpartition(":")
+        source = Path(folder).expanduser().resolve()
+        if (
+            not folder
+            or "," in str(source)
+            or not source.is_dir()
+            or tag in tags
+            or not re.fullmatch(r"[\w.-]{1,36}", tag, re.ASCII)
+        ):
+            raise ValueError(f"Invalid share or duplicate tag: {spec}")
+        tags.add(tag)
+        cmd += [
+            "--filesystem",
+            f"source={source},target={tag},driver.type=virtiofs,accessmode=passthrough",
+        ]
+    if args.autostart:
+        cmd.append("--autostart")
+    if args.uefi or img.uefi:
+        cmd += [
+            "--boot",
+            "firmware=efi,firmware.feature0.name=secure-boot,firmware.feature0.enabled=no",
+        ]
+    return cmd
+
+
+def verify(path, digest):
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            sha.update(chunk)
+    actual = sha.hexdigest()
+    if actual != digest.lower():
+        raise ValueError(f"SHA-256 mismatch: expected {digest}, got {actual}")
+
+
+def prepare_disks(img, disks):
+    root, size = disks[""]
+    # Stage beside the targets. link() publishes without replacing any file.
+    with tempfile.TemporaryDirectory(dir=root.parent, prefix=".virtinst-") as work:
+        stage = Path(work)
+        ready = stage / root.name
+        if img.url.startswith(("https://", "http://")):
+            source = stage / "download"
+            subprocess.run(
+                ["curl", "-fL", "--progress-bar", "-o", source, img.url], check=True
+            )
+            verify(source, img.digest)
+            info = json.loads(output("qemu-img", "info", "--output=json", source))
+            details = info.get("format-specific", {}).get("data", {})
+            if "backing-filename" in info or "data-file" in details:
+                raise ValueError("Downloaded image requires an external file")
+            if info["format"] == "qcow2":
+                source.rename(ready)
+        else:
+            source = Path(img.url).resolve()
+            if img.digest:
+                verify(source, img.digest)
+        if not ready.exists():
+            # Read local overlays in place so relative backing paths resolve.
+            subprocess.run(
+                ["qemu-img", "convert", "-O", "qcow2", source, ready], check=True
+            )
+        subprocess.run(
+            ["qemu-img", "resize", "-f", "qcow2", ready, f"{size}G"], check=True
+        )
+        for label, (path, gib) in disks.items():
+            if label:
+                with (stage / path.name).open("xb") as stream:
+                    stream.truncate(gib << 30)
+        for path, _ in disks.values():
+            os.link(stage / path.name, path)
+
+
+def wait_for_ip(name):
+    for _ in range(90):
+        state = virsh("domstate", name)
+        if state != "running":
+            raise ValueError(f"{name} stopped during boot: {state}")
+        for source in ("lease", "arp"):
+            try:
+                addresses = virsh("domifaddr", name, "--source", source)
+            except subprocess.CalledProcessError:
+                continue
+            match = re.search(r"\bipv4\s+([0-9.]+)/", addresses)
+            if match:
+                return match[1]
+        time.sleep(2)
+    raise TimeoutError(
+        f"Timed out waiting for IPv4. Check: virsh -c {URI} console {name}"
+    )
+
+
+def update_ssh_config(host, ip):
+    directory = Path.home() / ".ssh"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    directory.chmod(0o700)
+    config = directory / "config"
+    block = f"Host {host}\n    HostName {ip}\n"
+    lines = config.read_text().splitlines() if config.is_file() else []
+    result = []
+    skip = added = False
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 2 and fields[0].lower() in ("host", "match"):
+            single = fields[0].lower() == "host" and len(fields) == 2
+            skip = single and fields[1] == host
+            if single and fields[1] in (host, "*") and not added:
+                result.append(block)
+                added = True
+        if not skip:
+            result.append(line + "\n")
+    if not added:
+        result.append(block)
+    with tempfile.TemporaryDirectory(dir=directory) as work:
+        tmp = Path(work) / "config"
+        tmp.write_text("".join(result))
+        tmp.chmod(0o600)
+        tmp.replace(config)
+    known = directory / "known_hosts"
+    if known.is_file():
+        for entry in (ip, host):
+            subprocess.run(
+                ["ssh-keygen", "-R", entry, "-f", known],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+
+def main(argv):
+    args = arguments(argv)
+    if args.list is not None:
+        list_images(args.list, args.verbose)
+        return
+    tools = ["virsh", "virt-install", "qemu-img", "ssh-keygen"]
+    if args.image.startswith(("http://", "https://")) or not Path(args.image).is_file():
+        tools.append("curl")
+    for tool in tools:
+        if not shutil.which(tool):
+            raise ValueError(f"Missing command: {tool}")
+    if not any(map(shutil.which, ("xorriso", "genisoimage", "mkisofs"))):
+        raise ValueError("Install xorriso, genisoimage or mkisofs for cloud-init")
+    if args.name in virsh("list", "--all", "--name").splitlines():
+        raise ValueError(f"VM already exists: {args.name}")
+    disks = disk_plan(args, pool_path())
+    if not args.bridge and "default" not in virsh("net-list", "--name").splitlines():
+        raise ValueError("The default network is not active")
+    if args.bridge and not (Path("/sys/class/net") / args.bridge / "bridge").is_dir():
+        raise ValueError(f"No such bridge: {args.bridge}")
+    validate_cloud(args.user_data)
+    img = resolve(args.image, args.sha256)
+    print("Source:", img.url, flush=True)
+    if args.dry_run:
+        print("SHA-256:", img.digest or "not supplied")
+        for path, size in disks.values():
+            print(f"Create {path} ({size} GiB)")
+        print(shlex.join(install_command(args, img, disks, "<generated-meta-data>")))
+        return
+    with tempfile.TemporaryDirectory(prefix="virtinst-") as work:
+        metadata = Path(work) / "meta-data"
+        metadata.write_text(
+            yaml.safe_dump({"instance-id": args.name, "local-hostname": args.name})
+        )
+        cmd = install_command(args, img, disks, metadata)
+        if args.debug:
+            print(shlex.join(cmd))
+        prepare_disks(img, disks)
+        try:
+            subprocess.run(cmd, check=True)
+        except (OSError, subprocess.CalledProcessError):
+            print(
+                f"Install failed. Check virsh -c {URI} dominfo {args.name} before handling retained disks:",
+                file=sys.stderr,
+            )
+            for path, _ in disks.values():
+                print(path, file=sys.stderr)
+            raise
+    subprocess.run(
+        ["virsh", "-c", URI, "pool-refresh", "default"], stdout=subprocess.DEVNULL
+    )
+    print(f"Waiting for {args.name} to obtain an IP address ...", flush=True)
+    ip = wait_for_ip(args.name)
+    update_ssh_config(args.name, ip)
+    print(f"{args.name} has address {ip}. SSH and cloud-init may still be starting.")
+    print(f"  SSH: ssh {args.name}\n  Console: virsh console {args.name}")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        ET.ParseError,
+        yaml.YAMLError,
+        argparse.ArgumentTypeError,
+        subprocess.CalledProcessError,
+    ) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(
+            exc.returncode if isinstance(exc, subprocess.CalledProcessError) else 1
+        )

@@ -1,0 +1,177 @@
+"""Offline provisioning checks. Never contact the host's libvirt daemon."""
+
+import contextlib
+import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+loader = SourceFileLoader("wrapper", str(Path(__file__).with_name("virtinst")))
+vm = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(vm)
+
+
+class ProvisionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.args = vm.arguments(
+            ["--name", "lab", "--image", "rocky10", "--disk", "ost,2", "--size", "1"]
+        )
+        self.img = vm.Image(
+            "rocky10",
+            "10.3",
+            "https://example.org/base",
+            "a" * 64,
+            "rhel10-unknown",
+            True,
+        )
+
+    def test_existing_disks(self):
+        for name in ("lab.qcow2", "lab-ost.raw"):
+            path = self.dir / name
+            path.write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                vm.disk_plan(self.args, self.dir)
+            self.assertEqual(path.read_bytes(), b"keep")
+            path.unlink()
+        (self.dir / "lab.qcow2").symlink_to(self.dir / "missing")
+        with self.assertRaises(FileExistsError):
+            vm.disk_plan(self.args, self.dir)
+
+    def test_invalid_disk(self):
+        for spec in ("ost,4", "bad,0", "../data,2"):
+            self.args.disk = ["ost,2", spec]
+            with self.assertRaises((ValueError, vm.argparse.ArgumentTypeError)):
+                vm.disk_plan(self.args, self.dir)
+
+    def test_checksum_before_publish(self):
+        def download(cmd, check):
+            self.assertEqual(cmd[0], "curl")
+            Path(cmd[-2]).write_bytes(b"incomplete")
+
+        with patch.object(vm.subprocess, "run", side_effect=download):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                vm.prepare_disks(self.img, vm.disk_plan(self.args, self.dir))
+        self.assertEqual(list(self.dir.iterdir()), [])
+        with self.assertRaises(ValueError):
+            vm.resolve(self.img.url, None)
+
+    def test_flatten_relative_overlay(self):
+        src = self.dir / "source"
+        src.mkdir()
+        (src / "base").write_bytes(b"X" * 4096)
+        subprocess.run(
+            [
+                "qemu-img",
+                "create",
+                "-q",
+                "-f",
+                "qcow2",
+                "-F",
+                "raw",
+                "-b",
+                "base",
+                "overlay",
+            ],
+            cwd=src,
+            check=True,
+        )
+        overlay = src / "overlay"
+        digest = hashlib.sha256(overlay.read_bytes()).hexdigest()
+        vm.prepare_disks(
+            vm.resolve(str(overlay), digest), vm.disk_plan(self.args, self.dir)
+        )
+        info = json.loads(
+            vm.output("qemu-img", "info", "--output=json", self.dir / "lab.qcow2")
+        )
+        self.assertNotIn("backing-filename", info)
+        self.assertEqual(info["virtual-size"], 1 << 30)
+        self.assertEqual((self.dir / "lab-ost.raw").stat().st_size, 2 << 30)
+
+    def test_existing_file_after_planning(self):
+        disks = vm.disk_plan(self.args, self.dir)
+        source = self.dir / "source.raw"
+        source.write_bytes(b"x" * 4096)
+        root, _ = disks[""]
+        root.write_bytes(b"keep")
+        with self.assertRaises(FileExistsError):
+            vm.prepare_disks(vm.resolve(str(source), None), disks)
+        self.assertEqual(root.read_bytes(), b"keep")
+        self.assertFalse((self.dir / "lab-ost.raw").exists())
+
+    def test_rocky_vault(self):
+        missing = HTTPError("test", 404, "missing", {}, None)
+        sums = "SHA256 (Rocky-9-GenericCloud-Base.latest.x86_64.qcow2) = " + "b" * 64
+        with patch.object(vm, "fetch", side_effect=[missing, sums]):
+            img = vm.resolve("rocky9.4", None)
+        self.assertIn("/vault/rocky/9.4/", img.url)
+        self.assertEqual(img.digest, "b" * 64)
+        self.assertFalse(img.uefi)
+
+    @patch.object(vm, "output", return_value="rhel10-unknown")
+    def test_devices(self, output):
+        self.args.share = [f"{self.dir}:srcs"]
+        disks = vm.disk_plan(self.args, self.dir)
+        cmd = vm.install_command(self.args, self.img, disks, "meta")
+        self.assertIn("serial=ost", " ".join(cmd))
+        self.assertIn("driver.type=virtiofs", " ".join(cmd))
+        self.assertIn("firmware=efi", " ".join(cmd))
+        self.args.share *= 2
+        with self.assertRaises(ValueError):
+            vm.install_command(self.args, self.img, disks, "meta")
+
+    def test_dry_run(self):
+        def fake(*cmd):
+            return {
+                "pool-list": "default",
+                "pool-dumpxml": f'<pool type="dir"><target><path>{self.dir}</path></target></pool>',
+                "list": "",
+                "net-list": "default",
+            }[cmd[0]]
+
+        with patch.object(vm, "virsh", side_effect=fake), patch.object(
+            vm, "resolve", return_value=self.img
+        ), patch.object(vm, "validate_cloud"), patch.object(
+            vm.shutil, "which", return_value="tool"
+        ), patch.object(
+            vm, "output", return_value="rhel10-unknown"
+        ), patch.object(
+            vm.subprocess, "run"
+        ) as run, patch.object(
+            vm, "update_ssh_config"
+        ) as ssh, contextlib.redirect_stdout(
+            io.StringIO()
+        ) as log:
+            vm.main(["-n", "lab", "-i", "rocky10", "--dry-run"])
+            self.assertIn(str(self.dir / "lab.qcow2"), log.getvalue())
+            run.assert_not_called()
+            ssh.assert_not_called()
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_ssh_mapping(self):
+        with patch.object(vm.Path, "home", return_value=self.dir):
+            vm.update_ssh_config("lab", "192.0.2.1")
+            cfg = self.dir / ".ssh/config"
+            with cfg.open("a") as stream:
+                stream.write("host *\n    Port 22\n")
+            vm.update_ssh_config("lab", "192.0.2.2")
+            self.assertEqual(
+                cfg.read_text(),
+                "Host lab\n    HostName 192.0.2.2\nhost *\n    Port 22\n",
+            )
+            self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+
+    @patch.object(vm.time, "sleep")
+    def test_timeout(self, sleep):
+        with patch.object(vm, "virsh", return_value="running"):
+            with self.assertRaises(TimeoutError):
+                vm.wait_for_ip("lab")

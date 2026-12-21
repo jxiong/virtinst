@@ -1,42 +1,55 @@
 # virtinst
 
-Create standalone KVM guests under `/home/_kvm/images` from official cloud images (Ubuntu, Rocky Linux, Oracle Linux, openSUSE Leap, etc.) using `virt-install` and `cloud-init`. Once the VM gets a DHCP IP, its `Host <name>` entry is automatically added to (or updated in) `~/.ssh/config`.
+Create standalone KVM guests in the active `default` directory pool on `qemu:///system` from official cloud images (Ubuntu, Rocky Linux, Oracle Linux, openSUSE Leap, etc.) using `virt-install` and `cloud-init`. Once the VM gets a DHCP IP, its `Host <name>` entry is automatically added to (or updated in) `~/.ssh/config`.
 
 ## Setup
 
-Copy the cloud-init template and add your SSH public key(s) under `ssh_authorized_keys` (`user-data.yaml` is gitignored):
+Use Python 3.9 or later with PyYAML, `virsh`, `virt-install`, `qemu-img`, `ssh-keygen`, `curl` and an ISO builder such as `xorriso`. You need write access to the pool directory. Check its path with `virsh -c qemu:///system pool-dumpxml default`.
+
+Copy the template once and edit the usernames and `ssh_authorized_keys` in `user-data.yaml`. Git ignores your local copy.
 
 ```bash
-cp user-data.yaml.example user-data.yaml
+cp -n user-data.yaml.example user-data.yaml
 ```
 
 ## Usage
 
-List available cloud images:
-
 ```bash
-./virtinst -L
-```
-
-Create an Ubuntu 24.04 VM (downloads directly to `/home/_kvm/images/ubt24.qcow2` and resizes to 128 GiB):
-
-```bash
+./virtinst -L                    # Show current releases
+./virtinst -L rocky --verbose    # Include download URLs
+./virtinst -L rocky9             # Include archived point releases
 ./virtinst -n ubt24 -i ubuntu24.04
-```
-
-Create a Rocky 9, Oracle Linux 9, or openSUSE Leap 15.6 VM:
-
-```bash
-./virtinst -n rocky9 -i rocky9 -s 64 -r 8192 -c 4
+./virtinst -n rocky10 -i rocky10 -s 64 -r 8192 -c 4
 ./virtinst -n ol9 -i ol9
 ./virtinst -n leap156 -i leap15.6
 ```
 
-Create from an arbitrary URL:
+`rocky10` follows the latest Rocky 10 release. `rocky9.4` selects a point release. Rocky 10 presets use UEFI without Secure Boot. Use `-U` to request this for other images.
+
+Preview a VM with two sparse raw disks and a persistent virtiofs share:
 
 ```bash
-./virtinst -n ubt24 -i https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img -o ubuntu24.04
+./virtinst --name lab --image rocky9.4 --size 64 --memory 8192 --cpus 4 \
+    --disk mdt,8 --disk ost1,32 --share "$HOME/srcs:srcs" --dry-run
 ```
+
+The preview checks the host and queries image metadata. It does not download the disk, create a VM or change SSH settings. Remove `--dry-run` to provision the guest.
+
+The root disk is `lab.qcow2`. The extra disks are `lab-mdt.raw` and `lab-ost1.raw`. Each label becomes the disk serial. Sizes are in GiB. If any target already exists, the command stops. Inspect and handle existing files manually.
+
+`--share DIR:TAG` exposes the host directory to the guest on every boot. Only share directories you trust the guest to modify. Mount the example inside the guest with `sudo mount -t virtiofs srcs /mnt`.
+
+### Image verification and recovery
+
+Presets verify SHA-256 against the upstream catalog before resizing. For a custom URL, supply a trusted digest. For a local file, the digest is optional. Local overlays are flattened and downloaded images must be standalone.
+
+```bash
+./virtinst -n custom -i "$IMAGE_URL" --sha256 "$SHA256" -o ubuntu24.04
+```
+
+If installation fails after disk creation, check `virsh -c qemu:///system dominfo lab` before handling the retained files. An IPv4 timeout returns a nonzero status and leaves the VM intact. An IP address does not mean cloud-init has finished.
+
+Run the offline tests with `python3 -B -m unittest -v`. They use temporary disks and do not create guests.
 
 ## Temporary `virtiofs` Share
 
