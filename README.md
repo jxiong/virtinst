@@ -48,6 +48,18 @@ The root disk is `lab.qcow2`. The extra disks are `lab-mdt.raw` and `lab-ost1.ra
 
 `--share DIR:TAG` exposes the host directory to the guest on every boot. Only share directories you trust the guest to modify. Mount the example inside the guest with `sudo mount -t virtiofs srcs /mnt`.
 
+### Wait for first boot
+
+By default, `virtinst` returns after it finds an IPv4 address and sets up the SSH alias. To wait for provisioning, run:
+
+```bash
+./virtinst -n ubt24 -i ubuntu24.04 -w
+```
+
+`-w` (`--wait`) allows up to 2 minutes for noninteractive SSH login and then 15 minutes for `cloud-init status --wait --long`. The guest must accept your key for the username used by `ssh <name>`. Set `User` in your SSH config if your guest login differs from your local username. If the guest restricts access to the cloud-init runtime config, the check uses `sudo -n` and needs passwordless sudo.
+
+Cloud-init runs inside the guest. On first boot it reads the hostname and your cloud configuration, creates users, installs packages and runs `runcmd`. The wait returns an error if SSH fails or cloud-init does not report a clean finish. The VM and disks remain intact. Check `ssh <name> sudo -n cloud-init status --long` or `virsh console <name>`. The guest agent status is informational.
+
 ### Image verification and recovery
 
 Presets verify SHA-256 against the upstream catalog before resizing. For a custom URL, supply a trusted digest. For a local file, the digest is optional. Local overlays are flattened and downloaded images must be standalone.

@@ -222,7 +222,7 @@ def arguments(argv):
         epilog="""Examples:
   %(prog)s -L -v
   %(prog)s -L rocky9 -v
-  %(prog)s -n ubt24 -i ubuntu24.04
+  %(prog)s -n ubt24 -i ubuntu24.04 -w
   %(prog)s -n lab -i rocky9.4 --disk ost1,32 --share ~/srcs:srcs --dry-run
 
 To mount the example share inside the guest:
@@ -302,6 +302,12 @@ The guest can modify shared files. Only share directories you trust it to write.
         help="Start the VM on host boot (default: off).",
     )
     p.add_argument(
+        "-w",
+        "--wait",
+        action="store_true",
+        help="Wait for SSH and cloud-init (default: return after IP discovery).",
+    )
+    p.add_argument(
         "-d",
         "--debug",
         action="store_true",
@@ -321,9 +327,7 @@ The guest can modify shared files. Only share directories you trust it to write.
         metavar="DIR:TAG",
         help="Expose host directory DIR via virtiofs on every boot. TAG is the guest mount tag, not a path. Repeat for more shares.",
     )
-    p.add_argument(
-        "--mac", help="Guest MAC address (default: automatically assigned)."
-    )
+    p.add_argument("--mac", help="Guest MAC address (default: automatically assigned).")
     p.add_argument(
         "--sha256",
         type=str.lower,
@@ -559,6 +563,64 @@ def wait_for_ip(name):
     )
 
 
+def wait_for_guest(name):
+    ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", name]
+    print(f"Waiting for SSH on {name} ...", flush=True)
+    deadline = time.monotonic() + 120
+    error = ""
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            result = subprocess.run(
+                [*ssh, "true"], capture_output=True, text=True, timeout=remaining
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"SSH timeout. Check ssh {name}") from exc
+        if result.returncode == 0:
+            break
+        error = result.stderr.strip()
+        if "Host key verification failed" in error:
+            raise ValueError(error)
+        time.sleep(2)
+    else:
+        raise TimeoutError(f"SSH timeout. Check ssh {name} and the guest user. {error}")
+
+    print("SSH ready. Waiting for cloud-init ...", flush=True)
+    try:
+        status = subprocess.run(
+            [
+                *ssh,
+                "if test -x /run/cloud-init && "
+                "{ test ! -e /run/cloud-init/cloud.cfg || test -r /run/cloud-init/cloud.cfg; }; "
+                "then exec cloud-init status --wait --long; "
+                "else exec sudo -n cloud-init status --wait --long; fi",
+            ],
+            text=True,
+            stdout=subprocess.PIPE,
+            timeout=900,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(
+            f"Cloud-init timed out. Run: ssh {name} sudo -n cloud-init status --long"
+        ) from exc
+    if status.returncode or not re.search(
+        r"^\.*status:\s+done\s*$", status.stdout, re.M
+    ):
+        raise ValueError(
+            f"Cloud-init did not finish cleanly on {name} (exit {status.returncode}). "
+            f"Check sudo cloud-init status --long in the guest.\n{status.stdout.strip()}"
+        )
+    try:
+        agent = subprocess.run(
+            [*ssh, "systemctl is-active qemu-guest-agent"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        print("qemu-guest-agent:", agent.stdout.strip() or "unknown")
+    except subprocess.TimeoutExpired:
+        print("qemu-guest-agent: status check timed out", file=sys.stderr)
+
+
 def write_ssh_file(path, content):
     with tempfile.TemporaryDirectory(dir=path.parent) as work:
         tmp = Path(work) / "config"
@@ -606,6 +668,8 @@ def main(argv):
     tools = ["virsh", "virt-install", "qemu-img", "ssh-keygen"]
     if args.image.startswith(("http://", "https://")) or not Path(args.image).is_file():
         tools.append("curl")
+    if args.wait:
+        tools.append("ssh")
     for tool in tools:
         if not shutil.which(tool):
             raise ValueError(f"Missing command: {tool}")
@@ -652,7 +716,14 @@ def main(argv):
     print(f"Waiting for {args.name} to obtain an IP address ...", flush=True)
     ip = wait_for_ip(args.name)
     update_ssh_config(args.name, ip)
-    print(f"{args.name} has address {ip}. SSH and cloud-init may still be starting.")
+    if args.wait:
+        print(f"{args.name} has address {ip}.")
+        wait_for_guest(args.name)
+        print(f"{args.name} is ready.")
+    else:
+        print(
+            f"{args.name} has address {ip}. SSH and cloud-init may still be starting."
+        )
     print(f"  SSH: ssh {args.name}\n  Console: virsh console {args.name}")
 
 

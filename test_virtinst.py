@@ -235,3 +235,47 @@ class ProvisionTest(unittest.TestCase):
         with patch.object(vm, "virsh", return_value="running"):
             with self.assertRaises(TimeoutError):
                 vm.wait_for_ip("lab")
+
+    def test_wait_option(self):
+        base = ["-n", "lab", "-i", "rocky10"]
+        self.assertFalse(vm.arguments(base).wait)
+        for flag in ("-w", "--wait"):
+            self.assertTrue(vm.arguments(base + [flag]).wait)
+
+    @patch.object(vm.time, "sleep")
+    @patch.object(vm.subprocess, "run")
+    def test_guest_wait(self, run, sleep):
+        run.side_effect = [
+            subprocess.CompletedProcess([], 255, "", "connection refused"),
+            subprocess.CompletedProcess([], 0),
+            subprocess.CompletedProcess([], 0, "...status: done\n"),
+            subprocess.CompletedProcess([], 3, "inactive\n"),
+        ]
+        with contextlib.redirect_stdout(io.StringIO()):
+            vm.wait_for_guest("lab")
+        sleep.assert_called_once_with(2)
+        self.assertIn("BatchMode=yes", run.call_args_list[0].args[0])
+        self.assertIn(
+            "cloud-init status --wait --long", run.call_args_list[2].args[0][-1]
+        )
+
+    @patch.object(vm.subprocess, "run")
+    def test_failed_cloud_init(self, run):
+        for code, state in [(1, "error"), (2, "done"), (0, "disabled")]:
+            run.side_effect = [
+                subprocess.CompletedProcess([], 0),
+                subprocess.CompletedProcess([], code, f"status: {state}\n"),
+            ]
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(
+                ValueError
+            ):
+                vm.wait_for_guest("lab")
+
+    @patch.object(vm.subprocess, "run")
+    def test_guest_timeouts(self, run):
+        for stage in ([], [subprocess.CompletedProcess([], 0)]):
+            run.side_effect = stage + [subprocess.TimeoutExpired("ssh", 1)]
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(
+                TimeoutError
+            ):
+                vm.wait_for_guest("lab")
