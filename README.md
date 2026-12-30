@@ -22,6 +22,8 @@ Keep custom options such as `User` in the main config. Generated aliases use `St
 
 `-m` / `--memory` takes whole GiB (default: 16). For example, use `-m 8` for 8 GiB. Use `--mac` to specify a MAC address.
 
+By default, `virtinst` enables multiqueue `vhost-net` matching `--cpus` (`rx_queue_size=1024`; override with `--queues N`) and on multi-NUMA hosts pins vCPUs, emulator/`vhost`/disk `iothread` threads, and memory to a single host NUMA node (`--numa auto` by default; pass `--numa 0` to co-locate communicating VMs on one node, or `--numa none` to disable). Extra `--disk` raw targets use `cache=none`, `io=native`, and one dedicated QEMU `iothread` per disk.
+
 ```bash
 ./virtinst -L                    # Show current releases
 ./virtinst -L -v                 # Include download URLs (-Lv also works)
@@ -56,7 +58,7 @@ By default, `virtinst` returns after it finds an IPv4 address and sets up the SS
 ./virtinst -n ubt24 -i ubuntu24.04 -w
 ```
 
-`-w` (`--wait`) allows up to 2 minutes for noninteractive SSH login and then 15 minutes for `cloud-init status --wait --long`. The guest must accept your key for the username used by `ssh <name>`. Set `User` in your SSH config if your guest login differs from your local username. If the guest restricts access to the cloud-init runtime config, the check uses `sudo -n` and needs passwordless sudo.
+`-w` (`--wait`) allows up to 2 minutes for noninteractive SSH login and then 15 minutes for `sudo -n cloud-init status --wait --long`. The guest must accept your key for the username used by `ssh <name>`. Set `User` in your SSH config if your guest login differs from your local username. If passwordless sudo is unavailable, `virtinst` prints a warning and exits `0` once SSH is ready.
 
 Cloud-init runs inside the guest. On first boot it reads the hostname and your cloud configuration, creates users, installs packages and runs `runcmd`. The wait returns an error if SSH fails or cloud-init does not report a clean finish. The VM and disks remain intact. Check `ssh <name> sudo -n cloud-init status --long` or `virsh console <name>`. The guest agent status is informational.
 

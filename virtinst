@@ -21,6 +21,8 @@ import xml.etree.ElementTree as ET
 import yaml
 
 URI = "qemu:///system"
+NODE_ROOT = Path("/sys/devices/system/node")
+MAX_NET_QUEUES = 256
 ROCKY = "https://dl.rockylinux.org"
 UBUNTU = "https://cloud-images.ubuntu.com"
 LEAP = "https://download.opensuse.org/distribution/leap"
@@ -290,6 +292,19 @@ The guest can modify shared files. Only share directories you trust it to write.
         help="Use a host bridge instead of libvirt's 'default' network.",
     )
     p.add_argument(
+        "--queues",
+        type=positive,
+        metavar="N",
+        help=f"Virtio-net queue pairs (default: match --cpus, up to {MAX_NET_QUEUES}).",
+    )
+    p.add_argument(
+        "--numa",
+        default="auto",
+        metavar="NODE|auto|none",
+        help="Pin vCPUs, emulator/vhost threads and memory to a host NUMA node "
+        "(default: auto on multi-node hosts; use 'none' to disable).",
+    )
+    p.add_argument(
         "-U",
         "--uefi",
         action="store_true",
@@ -356,6 +371,10 @@ The guest can modify shared files. Only share directories you trust it to write.
         p.error("invalid MAC address")
     if args.bridge and not re.fullmatch(r"[\w.-]{1,15}", args.bridge):
         p.error("invalid bridge")
+    if args.queues and args.queues > MAX_NET_QUEUES:
+        p.error(f"network queues must be at most {MAX_NET_QUEUES}")
+    if args.numa not in ("auto", "none") and not re.fullmatch(r"[0-9]+", args.numa):
+        p.error("invalid NUMA node (expected node number, 'auto' or 'none')")
     return args
 
 
@@ -425,7 +444,84 @@ def disk_plan(args, directory):
     return disks
 
 
-def install_command(args, img, disks, metadata):
+def parse_cpulist(spec):
+    ids = []
+    for part in spec.strip().split(","):
+        if not part:
+            continue
+        start, sep, end = part.partition("-")
+        if sep:
+            ids.extend(range(int(start), int(end) + 1))
+        else:
+            ids.append(int(start))
+    return ids
+
+
+def host_numa_nodes(root=NODE_ROOT):
+    online = root / "online"
+    if not online.is_file():
+        return {}
+    nodes = {}
+    for node in parse_cpulist(online.read_text()):
+        path = root / f"node{node}"
+        cpulist_file = path / "cpulist"
+        if not cpulist_file.is_file():
+            continue
+        cpulist = cpulist_file.read_text().strip()
+        if not cpulist:
+            continue
+        cpus = len(parse_cpulist(cpulist))
+        mem = {}
+        meminfo = path / "meminfo"
+        if meminfo.is_file():
+            for line in meminfo.read_text().splitlines():
+                match = re.match(r"Node\s+\d+\s+(\S+):\s+(\d+)\s+kB", line)
+                if match:
+                    mem[match[1]] = int(match[2])
+        avail_kib = (
+            mem.get("MemFree", 0)
+            + mem.get("Active(file)", 0)
+            + mem.get("Inactive(file)", 0)
+        )
+        total_kib = mem.get("MemTotal", 0)
+        nodes[node] = (cpulist, cpus, avail_kib, total_kib)
+    return nodes
+
+
+def resolve_numa(args, root=NODE_ROOT):
+    if args.numa == "none":
+        return None
+    nodes = host_numa_nodes(root)
+    if args.numa != "auto":
+        node = int(args.numa)
+        if node not in nodes:
+            available = ", ".join(map(str, sorted(nodes))) or "none"
+            raise ValueError(
+                f"Host NUMA node {node} is not available (online: {available})"
+            )
+        cpulist, _, _, total_kib = nodes[node]
+        if total_kib == 0:
+            raise ValueError(f"Host NUMA node {node} has no local memory")
+        return (node, cpulist)
+    if len(nodes) <= 1:
+        return None
+    need_kib = args.memory << 20
+    fit = [
+        node
+        for node, (_, cpus, avail_kib, total_kib) in nodes.items()
+        if cpus >= args.cpus and total_kib >= need_kib and avail_kib >= need_kib
+    ]
+    if not fit:
+        print(
+            f"Warning: no single NUMA node fits {args.cpus} vCPUs and {args.memory} GiB; leaving NUMA unpinned",
+            file=sys.stderr,
+        )
+        return None
+    node = max(fit, key=lambda n: (nodes[n][2], -n))
+    return (node, nodes[node][0])
+
+
+def install_command(args, img, disks, metadata, numa=None):
     if any(
         "," in str(path) for path in (args.user_data.resolve(), disks[""][0], metadata)
     ):
@@ -434,9 +530,20 @@ def install_command(args, img, disks, metadata):
     osinfo = args.osinfo or (img.osinfo if img.osinfo in variants else "linux2024")
     if osinfo not in variants:
         raise ValueError(f"Unknown OS variant: {osinfo}")
+    queues = args.queues or min(args.cpus, MAX_NET_QUEUES)
     network = f"bridge={args.bridge}" if args.bridge else "network=default"
     if args.mac:
         network += ",mac=" + args.mac
+    network += ",model=virtio,driver.name=vhost"
+    if queues > 1:
+        network += f",driver.queues={queues}"
+    network += ",xpath0.set=./driver/@rx_queue_size,xpath0.value=1024"
+    vcpus = str(args.cpus)
+    if numa is not None:
+        node, cpulist = numa
+        # virt-install uses commas to separate sub-options, so double them in cpusets.
+        escaped = cpulist.replace(",", ",,")
+        vcpus = f"{args.cpus},cpuset={escaped}"
     cmd = [
         "virt-install",
         "--connect",
@@ -450,9 +557,9 @@ def install_command(args, img, disks, metadata):
         "--memorybacking",
         "source.type=memfd,access.mode=shared",
         "--vcpus",
-        str(args.cpus),
+        vcpus,
         "--network",
-        network + ",model=virtio",
+        network,
         "--arch",
         "x86_64",
         "--virt-type",
@@ -466,9 +573,32 @@ def install_command(args, img, disks, metadata):
         "--cloud-init",
         f"user-data={args.user_data.resolve()},meta-data={metadata}",
     ]
+    data_disks = [label for label in disks if label]
+    if data_disks:
+        cmd += ["--iothreads", str(len(data_disks))]
+    if numa is not None:
+        cputune = [f"emulatorpin.cpuset={escaped}"]
+        for idx in range(len(data_disks)):
+            cputune.append(
+                f"iothreadpin{idx}.iothread={idx + 1},iothreadpin{idx}.cpuset={escaped}"
+            )
+        cmd += [
+            "--cputune",
+            ",".join(cputune),
+            "--numatune",
+            f"memory.mode=strict,memory.nodeset={node}",
+        ]
+    iothread = 0
     for label, (path, _) in disks.items():
-        fmt = f"raw,serial={label}" if label else "qcow2"
-        cmd += ["--disk", f"path={path},bus=virtio,format={fmt},discard=unmap"]
+        if label:
+            iothread += 1
+            spec = (
+                f"path={path},bus=virtio,format=raw,serial={label},"
+                f"discard=unmap,cache=none,io=native,driver.iothread={iothread}"
+            )
+        else:
+            spec = f"path={path},bus=virtio,format=qcow2,discard=unmap"
+        cmd += ["--disk", spec]
     tags = set()
     for spec in args.share:
         folder, _, tag = spec.rpartition(":")
@@ -584,16 +714,26 @@ def wait_for_guest(name):
     else:
         raise TimeoutError(f"SSH timeout. Check ssh {name} and the guest user. {error}")
 
+    try:
+        sudo = subprocess.run(
+            [*ssh, "sudo -n true"], capture_output=True, text=True, timeout=15
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError(
+            f"Timed out checking sudo on {name}. Check ssh {name}"
+        ) from exc
+    if sudo.returncode != 0:
+        print(
+            f"Warning: passwordless sudo is unavailable on {name}; "
+            "skipping cloud-init wait. SSH is ready, but cloud-init may still be running.",
+            file=sys.stderr,
+        )
+        return False
+
     print("SSH ready. Waiting for cloud-init ...", flush=True)
     try:
         status = subprocess.run(
-            [
-                *ssh,
-                "if test -x /run/cloud-init && "
-                "{ test ! -e /run/cloud-init/cloud.cfg || test -r /run/cloud-init/cloud.cfg; }; "
-                "then exec cloud-init status --wait --long; "
-                "else exec sudo -n cloud-init status --wait --long; fi",
-            ],
+            [*ssh, "sudo -n cloud-init status --wait --long"],
             text=True,
             stdout=subprocess.PIPE,
             timeout=900,
@@ -619,6 +759,7 @@ def wait_for_guest(name):
         print("qemu-guest-agent:", agent.stdout.strip() or "unknown")
     except subprocess.TimeoutExpired:
         print("qemu-guest-agent: status check timed out", file=sys.stderr)
+    return True
 
 
 def write_ssh_file(path, content):
@@ -683,20 +824,25 @@ def main(argv):
     if args.bridge and not (Path("/sys/class/net") / args.bridge / "bridge").is_dir():
         raise ValueError(f"No such bridge: {args.bridge}")
     validate_cloud(args.user_data)
+    numa = resolve_numa(args)
     img = resolve(args.image, args.sha256)
     print("Source:", img.url, flush=True)
+    if numa is not None:
+        print(f"NUMA: node {numa[0]} (CPUs {numa[1]})", flush=True)
     if args.dry_run:
         print("SHA-256:", img.digest or "not supplied")
         for path, size in disks.values():
             print(f"Create {path} ({size} GiB)")
-        print(shlex.join(install_command(args, img, disks, "<generated-meta-data>")))
+        print(
+            shlex.join(install_command(args, img, disks, "<generated-meta-data>", numa))
+        )
         return
     with tempfile.TemporaryDirectory(prefix="virtinst-") as work:
         metadata = Path(work) / "meta-data"
         metadata.write_text(
             yaml.safe_dump({"instance-id": args.name, "local-hostname": args.name})
         )
-        cmd = install_command(args, img, disks, metadata)
+        cmd = install_command(args, img, disks, metadata, numa)
         if args.debug:
             print(shlex.join(cmd))
         prepare_disks(img, disks)
@@ -718,8 +864,8 @@ def main(argv):
     update_ssh_config(args.name, ip)
     if args.wait:
         print(f"{args.name} has address {ip}.")
-        wait_for_guest(args.name)
-        print(f"{args.name} is ready.")
+        if wait_for_guest(args.name):
+            print(f"{args.name} is ready.")
     else:
         print(
             f"{args.name} has address {ip}. SSH and cloud-init may still be starting."

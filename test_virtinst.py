@@ -248,21 +248,37 @@ class ProvisionTest(unittest.TestCase):
         run.side_effect = [
             subprocess.CompletedProcess([], 255, "", "connection refused"),
             subprocess.CompletedProcess([], 0),
+            subprocess.CompletedProcess([], 0),
             subprocess.CompletedProcess([], 0, "...status: done\n"),
             subprocess.CompletedProcess([], 3, "inactive\n"),
         ]
         with contextlib.redirect_stdout(io.StringIO()):
-            vm.wait_for_guest("lab")
+            self.assertTrue(vm.wait_for_guest("lab"))
         sleep.assert_called_once_with(2)
         self.assertIn("BatchMode=yes", run.call_args_list[0].args[0])
-        self.assertIn(
-            "cloud-init status --wait --long", run.call_args_list[2].args[0][-1]
+        self.assertEqual(run.call_args_list[2].args[0][-1], "sudo -n true")
+        self.assertEqual(
+            run.call_args_list[3].args[0][-1], "sudo -n cloud-init status --wait --long"
         )
+
+    @patch.object(vm.subprocess, "run")
+    def test_guest_wait_no_sudo(self, run):
+        run.side_effect = [
+            subprocess.CompletedProcess([], 0),
+            subprocess.CompletedProcess([], 1, "", "sudo: a password is required\n"),
+        ]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ) as err:
+            self.assertFalse(vm.wait_for_guest("lab"))
+        self.assertIn("passwordless sudo is unavailable", err.getvalue())
+        self.assertEqual(run.call_count, 2)
 
     @patch.object(vm.subprocess, "run")
     def test_failed_cloud_init(self, run):
         for code, state in [(1, "error"), (2, "done"), (0, "disabled")]:
             run.side_effect = [
+                subprocess.CompletedProcess([], 0),
                 subprocess.CompletedProcess([], 0),
                 subprocess.CompletedProcess([], code, f"status: {state}\n"),
             ]
@@ -273,9 +289,131 @@ class ProvisionTest(unittest.TestCase):
 
     @patch.object(vm.subprocess, "run")
     def test_guest_timeouts(self, run):
-        for stage in ([], [subprocess.CompletedProcess([], 0)]):
+        for stage in (
+            [],
+            [subprocess.CompletedProcess([], 0)],
+            [subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0)],
+        ):
             run.side_effect = stage + [subprocess.TimeoutExpired("ssh", 1)]
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(
                 TimeoutError
             ):
                 vm.wait_for_guest("lab")
+
+    def _make_numa_sysfs(self, nodes, name="node"):
+        root = self.dir / name
+        root.mkdir()
+        (root / "online").write_text(",".join(map(str, sorted(nodes))) + "\n")
+        for node, (cpulist, free_gib, file_gib, total_gib) in nodes.items():
+            ndir = root / f"node{node}"
+            ndir.mkdir()
+            (ndir / "cpulist").write_text(cpulist + "\n")
+            (ndir / "meminfo").write_text(
+                f"Node {node} MemTotal: {total_gib << 20} kB\n"
+                f"Node {node} MemFree: {free_gib << 20} kB\n"
+                f"Node {node} Active(file): 0 kB\n"
+                f"Node {node} Inactive(file): {file_gib << 20} kB\n"
+            )
+        return root
+
+    def test_numa_resolution(self):
+        root = self._make_numa_sysfs(
+            {
+                0: ("0-15,32-47", 20, 10, 64),
+                1: ("16-31,48-63", 40, 15, 64),
+                2: ("64-71", 50, 0, 0),
+            }
+        )
+        args = vm.arguments(["-n", "lab", "-i", "rocky10", "-c", "8", "-m", "16"])
+        self.assertEqual(vm.resolve_numa(args, root), (1, "16-31,48-63"))
+
+        args_explicit = vm.arguments(["-n", "lab", "-i", "rocky10", "--numa", "0"])
+        self.assertEqual(vm.resolve_numa(args_explicit, root), (0, "0-15,32-47"))
+
+        args_none = vm.arguments(["-n", "lab", "-i", "rocky10", "--numa", "none"])
+        self.assertIsNone(vm.resolve_numa(args_none, root))
+
+        args_big = vm.arguments(["-n", "lab", "-i", "rocky10", "-c", "64", "-m", "16"])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIsNone(vm.resolve_numa(args_big, root))
+        self.assertIn("no single NUMA node fits", err.getvalue())
+
+        args_missing = vm.arguments(["-n", "lab", "-i", "rocky10", "--numa", "9"])
+        with self.assertRaisesRegex(ValueError, "not available"):
+            vm.resolve_numa(args_missing, root)
+
+        args_memless = vm.arguments(["-n", "lab", "-i", "rocky10", "--numa", "2"])
+        with self.assertRaisesRegex(ValueError, "no local memory"):
+            vm.resolve_numa(args_memless, root)
+
+        single = self._make_numa_sysfs({0: ("0-15", 40, 0, 64)}, name="single")
+        self.assertIsNone(vm.resolve_numa(args, single))
+        self.assertEqual(vm.resolve_numa(args_explicit, single), (0, "0-15"))
+
+    @patch.object(vm, "output", return_value="rhel10-unknown")
+    def test_numa_and_multiqueue_command(self, output):
+        args = vm.arguments(["-n", "lab", "-i", "rocky10", "-c", "8"])
+        disks = vm.disk_plan(args, self.dir)
+        cmd = vm.install_command(args, self.img, disks, "meta", numa=(0, "0-23,144-167"))
+        self.assertEqual(cmd[cmd.index("--vcpus") + 1], "8,cpuset=0-23,,144-167")
+        self.assertEqual(
+            cmd[cmd.index("--cputune") + 1], "emulatorpin.cpuset=0-23,,144-167"
+        )
+        self.assertEqual(
+            cmd[cmd.index("--numatune") + 1], "memory.mode=strict,memory.nodeset=0"
+        )
+        self.assertEqual(
+            cmd[cmd.index("--network") + 1],
+            "network=default,model=virtio,driver.name=vhost,driver.queues=8,"
+            "xpath0.set=./driver/@rx_queue_size,xpath0.value=1024",
+        )
+        self.assertNotIn("--iothreads", cmd)
+
+        args_disks = vm.arguments(
+            [
+                "-n",
+                "oss1",
+                "-i",
+                "rocky10",
+                "-c",
+                "8",
+                "--disk",
+                "ost0,32",
+                "--disk",
+                "ost1,32",
+            ]
+        )
+        oss_disks = vm.disk_plan(args_disks, self.dir)
+        cmd_oss = vm.install_command(
+            args_disks, self.img, oss_disks, "meta", numa=(0, "0-23,144-167")
+        )
+        self.assertEqual(cmd_oss[cmd_oss.index("--iothreads") + 1], "2")
+        self.assertEqual(
+            cmd_oss[cmd_oss.index("--cputune") + 1],
+            "emulatorpin.cpuset=0-23,,144-167,"
+            "iothreadpin0.iothread=1,iothreadpin0.cpuset=0-23,,144-167,"
+            "iothreadpin1.iothread=2,iothreadpin1.cpuset=0-23,,144-167",
+        )
+        disk_args = [
+            cmd_oss[i + 1] for i, tok in enumerate(cmd_oss) if tok == "--disk"
+        ]
+        self.assertEqual(len(disk_args), 3)
+        self.assertNotIn("cache=none", disk_args[0])
+        self.assertNotIn("driver.iothread=", disk_args[0])
+        self.assertIn("serial=ost0,discard=unmap,cache=none,io=native,driver.iothread=1", disk_args[1])
+        self.assertIn("serial=ost1,discard=unmap,cache=none,io=native,driver.iothread=2", disk_args[2])
+
+        args_q1 = vm.arguments(["-n", "lab", "-i", "rocky10", "-c", "4", "--queues", "1"])
+        cmd_q1 = vm.install_command(args_q1, self.img, disks, "meta", numa=None)
+        self.assertEqual(cmd_q1[cmd_q1.index("--vcpus") + 1], "4")
+        self.assertNotIn("--cputune", cmd_q1)
+        self.assertNotIn("--numatune", cmd_q1)
+        self.assertNotIn("driver.queues=", cmd_q1[cmd_q1.index("--network") + 1])
+
+    def test_numa_and_queues_validation(self):
+        base = ["-n", "lab", "-i", "rocky10"]
+        for flags in (["--numa", "-1"], ["--numa", "foo"], ["--queues", "0"], ["--queues", "257"]):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as error:
+                    vm.arguments(base + flags)
+                self.assertEqual(error.exception.code, 2)
