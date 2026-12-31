@@ -37,16 +37,16 @@ By default, `virtinst` enables multiqueue `vhost-net` matching `--cpus` (`rx_que
 
 `rocky10` follows the latest Rocky 10 release. `rocky9.4` selects a point release. Rocky 10 presets use UEFI without Secure Boot. Use `-U` to request this for other images.
 
-Preview a VM with two sparse raw disks and a persistent virtiofs share:
+Preview a VM with two sparse raw disks (one in a non-default `lustre` directory pool) and a persistent virtiofs share:
 
 ```bash
 ./virtinst --name lab --image rocky9.4 --size 64 --memory 8 --cpus 4 \
-    --disk mdt,8 --disk ost1,32 --share "$HOME/srcs:srcs" --dry-run
+    --disk mdt,8 --disk ost1,32,lustre --share "$HOME/srcs:srcs" --dry-run
 ```
 
 The preview checks the host and queries image metadata. It does not download the disk, create a VM or change SSH settings. Remove `--dry-run` to provision the guest.
 
-The root disk is `lab.qcow2`. The extra disks are `lab-mdt.raw` and `lab-ost1.raw`. Each label becomes the disk serial. Sizes are in GiB. If any target already exists, the command stops. Inspect and handle existing files manually.
+The root disk is `lab.qcow2` in the `default` pool. Extra `--disk LABEL,GiB[,POOL]` targets are `<name>-<label>.raw` (for example `lab-mdt.raw` in `default` and `lab-ost1.raw` in `lustre`). Each label becomes the disk serial, sizes are in GiB, and omitting `POOL` uses `default`. Non-default pools must be active `dir` storage pools on `qemu:///system` that you can write to. If any target already exists, the command stops. Inspect and handle existing files manually.
 
 `--share DIR:TAG` exposes the host directory to the guest on every boot. Only share directories you trust the guest to modify. Mount the example inside the guest with `sudo mount -t virtiofs srcs /mnt`.
 

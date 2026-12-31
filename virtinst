@@ -2,6 +2,7 @@
 """Provision standalone KVM guests with virt-install and cloud-init."""
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -226,6 +227,7 @@ def arguments(argv):
   %(prog)s -L rocky9 -v
   %(prog)s -n ubt24 -i ubuntu24.04 -w
   %(prog)s -n lab -i rocky9.4 --disk ost1,32 --share ~/srcs:srcs --dry-run
+  %(prog)s -n oss1 -i rocky9.4 --disk ost0,1024,lustre --dry-run
 
 To mount the example share inside the guest:
   sudo mount -t virtiofs srcs /mnt
@@ -332,8 +334,8 @@ The guest can modify shared files. Only share directories you trust it to write.
         "--disk",
         action="append",
         default=[],
-        metavar="LABEL,GiB",
-        help="Add a sparse raw disk. LABEL is its serial, e.g. ost1,32 for 32 GiB. Repeat for more disks.",
+        metavar="LABEL,GiB[,POOL]",
+        help="Add a sparse raw disk. LABEL is its serial, e.g. ost1,32 or ost1,32,lustre (default pool: default). Repeat for more disks.",
     )
     p.add_argument(
         "--share",
@@ -379,7 +381,10 @@ The guest can modify shared files. Only share directories you trust it to write.
 
 
 def validate_cloud(path):
-    data = yaml.safe_load(path.read_text())
+    text = path.read_text()
+    if not re.fullmatch(r"#cloud-config[ \t]*", text.partition("\n")[0].rstrip("\r")):
+        raise ValueError(f"Expected #cloud-config header on first line of {path}")
+    data = yaml.safe_load(text)
     if not isinstance(data, dict) or not isinstance(data.get("users", []), list):
         raise ValueError("Expected cloud-config with a list of users")
     for user in [data, *data.get("users", [])]:
@@ -412,32 +417,53 @@ def validate_cloud(path):
         raise ValueError(f"Configure an SSH public key or password in {path}")
 
 
-def pool_path():
-    if "default" not in virsh("pool-list", "--name").splitlines():
-        raise ValueError("The default storage pool is not active")
-    pool = ET.fromstring(virsh("pool-dumpxml", "default"))
+def pool_path(name="default", active=None):
+    if active is None:
+        active = virsh("pool-list", "--name").splitlines()
+    if name not in active:
+        raise ValueError(f"Storage pool '{name}' is not active")
+    pool = ET.fromstring(virsh("pool-dumpxml", name))
     directory = Path(pool.findtext("target/path") or "")
     if (
         pool.get("type") != "dir"
         or not directory.is_absolute()
         or not directory.is_dir()
     ):
-        raise ValueError("Expected a local directory for the default pool")
+        raise ValueError(f"Expected a local directory for storage pool '{name}'")
     if not os.access(directory, os.W_OK | os.X_OK):
         raise ValueError(f"Cannot write to {directory}")
     return directory
 
 
-def disk_plan(args, directory):
-    disks = {"": (directory / f"{args.name}.qcow2", args.size)}
+def pool_paths(names):
+    active = set(virsh("pool-list", "--name").splitlines())
+    return {name: pool_path(name, active) for name in dict.fromkeys(names)}
+
+
+def parse_disk(spec):
+    parts = spec.split(",")
+    if len(parts) not in (2, 3):
+        raise ValueError(f"Invalid disk specification: {spec}")
+    label, size = parts[0], parts[1]
+    pool = parts[2] if len(parts) == 3 else "default"
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,19}", label, re.ASCII):
+        raise ValueError(f"Invalid disk label: {label}")
+    if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,62}", pool, re.ASCII):
+        raise ValueError(f"Invalid pool name: {pool}")
+    return label, positive(size), pool
+
+
+def disk_plan(args, pools):
+    if isinstance(pools, Path):
+        pools = {"default": pools}
+    disks = {"": (pools["default"] / f"{args.name}.qcow2", args.size)}
     for spec in args.disk:
-        label, _, size = spec.partition(",")
-        if (
-            not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,19}", label, re.ASCII)
-            or label in disks
-        ):
+        label, size, pool = parse_disk(spec)
+        if label in disks:
             raise ValueError(f"Invalid or duplicate disk label: {label}")
-        disks[label] = (directory / f"{args.name}-{label}.raw", positive(size))
+        if pool not in pools:
+            raise ValueError(f"Unknown storage pool: {pool}")
+        disks[label] = (pools[pool] / f"{args.name}-{label}.raw", size)
     for path, _ in disks.values():
         if os.path.lexists(path):
             raise FileExistsError(f"Disk already exists: {path}. Resolve manually.")
@@ -523,7 +549,12 @@ def resolve_numa(args, root=NODE_ROOT):
 
 def install_command(args, img, disks, metadata, numa=None):
     if any(
-        "," in str(path) for path in (args.user_data.resolve(), disks[""][0], metadata)
+        "," in str(path)
+        for path in (
+            args.user_data.resolve(),
+            metadata,
+            *(path for path, _ in disks.values()),
+        )
     ):
         raise ValueError("virt-install paths must not contain commas")
     variants = set(re.split(r"[,\s]+", output("virt-install", "--osinfo", "list")))
@@ -638,12 +669,24 @@ def verify(path, digest):
 
 def prepare_disks(img, disks):
     root, size = disks[""]
-    # Stage beside the targets. link() publishes without replacing any file.
-    with tempfile.TemporaryDirectory(dir=root.parent, prefix=".virtinst-") as work:
-        stage = Path(work)
-        ready = stage / root.name
+    # Stage beside each target so link() stays on the same filesystem without replacing any file.
+    with contextlib.ExitStack() as stack:
+        stages = {}
+
+        def stage_for(directory):
+            key = directory.resolve()
+            if key not in stages:
+                stages[key] = Path(
+                    stack.enter_context(
+                        tempfile.TemporaryDirectory(dir=directory, prefix=".virtinst-")
+                    )
+                )
+            return stages[key]
+
+        root_stage = stage_for(root.parent)
+        ready = root_stage / root.name
         if img.url.startswith(("https://", "http://")):
-            source = stage / "download"
+            source = root_stage / "download"
             subprocess.run(
                 ["curl", "-fL", "--progress-bar", "-o", source, img.url], check=True
             )
@@ -666,12 +709,25 @@ def prepare_disks(img, disks):
         subprocess.run(
             ["qemu-img", "resize", "-f", "qcow2", ready, f"{size}G"], check=True
         )
+        staged = [(ready, root)]
         for label, (path, gib) in disks.items():
             if label:
-                with (stage / path.name).open("xb") as stream:
+                temp = stage_for(path.parent) / path.name
+                with temp.open("xb") as stream:
                     stream.truncate(gib << 30)
-        for path, _ in disks.values():
-            os.link(stage / path.name, path)
+                staged.append((temp, path))
+        published = []
+        try:
+            for temp, path in staged:
+                os.link(temp, path)
+                published.append(path)
+        except BaseException:
+            for path in published:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise
 
 
 def wait_for_ip(name):
@@ -818,7 +874,9 @@ def main(argv):
         raise ValueError("Install xorriso, genisoimage or mkisofs for cloud-init")
     if args.name in virsh("list", "--all", "--name").splitlines():
         raise ValueError(f"VM already exists: {args.name}")
-    disks = disk_plan(args, pool_path())
+    requested_pools = ["default", *(parse_disk(spec)[2] for spec in args.disk)]
+    pools = pool_paths(requested_pools)
+    disks = disk_plan(args, pools)
     if not args.bridge and "default" not in virsh("net-list", "--name").splitlines():
         raise ValueError("The default network is not active")
     if args.bridge and not (Path("/sys/class/net") / args.bridge / "bridge").is_dir():
@@ -856,9 +914,10 @@ def main(argv):
             for path, _ in disks.values():
                 print(path, file=sys.stderr)
             raise
-    subprocess.run(
-        ["virsh", "-c", URI, "pool-refresh", "default"], stdout=subprocess.DEVNULL
-    )
+    for pool in pools:
+        subprocess.run(
+            ["virsh", "-c", URI, "pool-refresh", pool], stdout=subprocess.DEVNULL
+        )
     print(f"Waiting for {args.name} to obtain an IP address ...", flush=True)
     ip = wait_for_ip(args.name)
     update_ssh_config(args.name, ip)

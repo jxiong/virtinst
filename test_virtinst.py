@@ -57,10 +57,20 @@ class ProvisionTest(unittest.TestCase):
             vm.disk_plan(self.args, self.dir)
 
     def test_invalid_disk(self):
-        for spec in ("ost,4", "bad,0", "../data,2"):
+        for spec in (
+            "ost,4",
+            "ost,4,lustre",
+            "bad,0",
+            "../data,2",
+            "missing_size",
+            "ost2,2,",
+            "ost2,2,lustre,extra",
+            "ost2,2,../bad",
+            "ost2,2,-bad",
+        ):
             self.args.disk = ["ost,2", spec]
             with self.assertRaises((ValueError, vm.argparse.ArgumentTypeError)):
-                vm.disk_plan(self.args, self.dir)
+                vm.disk_plan(self.args, {"default": self.dir, "lustre": self.dir})
 
     def test_checksum_before_publish(self):
         def download(cmd, check):
@@ -417,3 +427,221 @@ class ProvisionTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as error:
                     vm.arguments(base + flags)
                 self.assertEqual(error.exception.code, 2)
+
+    @patch.object(vm, "output", return_value="rhel10-unknown")
+    def test_disk_non_default_pool(self, output):
+        default_dir = self.dir / "default"
+        lustre_dir = self.dir / "lustre"
+        default_dir.mkdir()
+        lustre_dir.mkdir()
+        args = vm.arguments(
+            [
+                "-n",
+                "oss1",
+                "-i",
+                "rocky10",
+                "--disk",
+                "mgt,4",
+                "--disk",
+                "ost0,2,lustre",
+                "--disk",
+                "ost1,3,lustre",
+            ]
+        )
+        pools = {"default": default_dir, "lustre": lustre_dir}
+        disks = vm.disk_plan(args, pools)
+        self.assertEqual(disks[""], (default_dir / "oss1.qcow2", 128))
+        self.assertEqual(disks["mgt"], (default_dir / "oss1-mgt.raw", 4))
+        self.assertEqual(disks["ost0"], (lustre_dir / "oss1-ost0.raw", 2))
+        self.assertEqual(disks["ost1"], (lustre_dir / "oss1-ost1.raw", 3))
+
+        cmd = vm.install_command(args, self.img, disks, "meta")
+        disk_args = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--disk"]
+        self.assertIn(f"path={default_dir / 'oss1.qcow2'},", disk_args[0])
+        self.assertIn(f"path={default_dir / 'oss1-mgt.raw'},", disk_args[1])
+        self.assertIn(f"path={lustre_dir / 'oss1-ost0.raw'},", disk_args[2])
+        self.assertIn(f"path={lustre_dir / 'oss1-ost1.raw'},", disk_args[3])
+
+        # Existing file in non-default pool is rejected.
+        (lustre_dir / "oss1-ost0.raw").write_bytes(b"keep")
+        with self.assertRaises(FileExistsError):
+            vm.disk_plan(args, pools)
+        (lustre_dir / "oss1-ost0.raw").unlink()
+
+        # Comma in a non-default pool path is rejected before calling virt-install.
+        comma_dir = self.dir / "bad,pool"
+        comma_dir.mkdir()
+        comma_disks = vm.disk_plan(args, {"default": default_dir, "lustre": comma_dir})
+        with self.assertRaisesRegex(ValueError, "must not contain commas"):
+            vm.install_command(args, self.img, comma_disks, "meta")
+
+    def test_pool_paths_validation(self):
+        default_dir = self.dir / "default"
+        lustre_dir = self.dir / "lustre"
+        default_dir.mkdir()
+        lustre_dir.mkdir()
+        calls = []
+
+        def fake(*cmd):
+            calls.append(cmd)
+            if cmd[0] == "pool-list":
+                return "default\nlustre\nblockpool"
+            if cmd == ("pool-dumpxml", "default"):
+                return f'<pool type="dir"><target><path>{default_dir}</path></target></pool>'
+            if cmd == ("pool-dumpxml", "lustre"):
+                return f'<pool type="dir"><target><path>{lustre_dir}</path></target></pool>'
+            if cmd == ("pool-dumpxml", "blockpool"):
+                return '<pool type="logical"><target><path>/dev/vg0</path></target></pool>'
+            raise AssertionError(cmd)
+
+        with patch.object(vm, "virsh", side_effect=fake):
+            resolved = vm.pool_paths(["default", "lustre", "lustre"])
+            self.assertEqual(resolved, {"default": default_dir, "lustre": lustre_dir})
+            self.assertEqual(
+                calls,
+                [
+                    ("pool-list", "--name"),
+                    ("pool-dumpxml", "default"),
+                    ("pool-dumpxml", "lustre"),
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "not active"):
+                vm.pool_paths(["default", "missing"])
+            with self.assertRaisesRegex(ValueError, "local directory"):
+                vm.pool_paths(["default", "blockpool"])
+
+    def test_prepare_disks_multi_pool_and_rollback(self):
+        default_dir = self.dir / "default"
+        lustre_dir = self.dir / "lustre"
+        default_dir.mkdir()
+        lustre_dir.mkdir()
+        source = self.dir / "source.raw"
+        source.write_bytes(b"x" * 4096)
+
+        args = vm.arguments(
+            ["-n", "oss1", "-i", str(source), "-s", "1", "--disk", "ost0,2,lustre"]
+        )
+        disks = vm.disk_plan(args, {"default": default_dir, "lustre": lustre_dir})
+
+        # Verify each os.link stays within the same parent directory (same filesystem).
+        orig_link = vm.os.link
+        linked_parents = []
+
+        def checked_link(src, dst):
+            linked_parents.append((Path(src).parent.parent, Path(dst).parent))
+            return orig_link(src, dst)
+
+        with patch.object(vm.os, "link", side_effect=checked_link):
+            vm.prepare_disks(vm.resolve(str(source), None), disks)
+        for src_parent, dst_parent in linked_parents:
+            self.assertEqual(src_parent.resolve(), dst_parent.resolve())
+        self.assertEqual([p.name for p in default_dir.iterdir()], ["oss1.qcow2"])
+        self.assertEqual([p.name for p in lustre_dir.iterdir()], ["oss1-ost0.raw"])
+        self.assertEqual((lustre_dir / "oss1-ost0.raw").stat().st_size, 2 << 30)
+
+        # If a non-default pool disk appears before publish, roll back the root disk.
+        args2 = vm.arguments(
+            ["-n", "oss2", "-i", str(source), "-s", "1", "--disk", "ost2,2,lustre"]
+        )
+        disks2 = vm.disk_plan(args2, {"default": default_dir, "lustre": lustre_dir})
+        (lustre_dir / "oss2-ost2.raw").write_bytes(b"keep")
+        with self.assertRaises(FileExistsError):
+            vm.prepare_disks(vm.resolve(str(source), None), disks2)
+        self.assertFalse((default_dir / "oss2.qcow2").exists())
+        self.assertEqual((lustre_dir / "oss2-ost2.raw").read_bytes(), b"keep")
+
+    def test_multi_pool_dry_run_and_refresh(self):
+        default_dir = self.dir / "default"
+        lustre_dir = self.dir / "lustre"
+        default_dir.mkdir()
+        lustre_dir.mkdir()
+
+        def fake(*cmd):
+            if cmd[0] == "pool-list":
+                return "default\nlustre"
+            if cmd == ("pool-dumpxml", "default"):
+                return f'<pool type="dir"><target><path>{default_dir}</path></target></pool>'
+            if cmd == ("pool-dumpxml", "lustre"):
+                return f'<pool type="dir"><target><path>{lustre_dir}</path></target></pool>'
+            return {"list": "", "net-list": "default"}[cmd[0]]
+
+        base = [
+            "-n",
+            "oss1",
+            "-i",
+            "rocky10",
+            "--disk",
+            "ost0,32,lustre",
+            "--disk",
+            "ost1,32,lustre",
+        ]
+        with patch.object(vm, "virsh", side_effect=fake), patch.object(
+            vm, "resolve", return_value=self.img
+        ), patch.object(vm, "validate_cloud"), patch.object(
+            vm.shutil, "which", return_value="tool"
+        ), patch.object(
+            vm, "output", return_value="rhel10-unknown"
+        ), patch.object(
+            vm.subprocess, "run"
+        ) as run, patch.object(
+            vm, "update_ssh_config"
+        ), contextlib.redirect_stdout(
+            io.StringIO()
+        ) as log:
+            vm.main([*base, "--dry-run"])
+            out = log.getvalue()
+            self.assertIn(str(default_dir / "oss1.qcow2"), out)
+            self.assertIn(str(lustre_dir / "oss1-ost0.raw"), out)
+            self.assertIn(str(lustre_dir / "oss1-ost1.raw"), out)
+            run.assert_not_called()
+
+        with patch.object(vm, "virsh", side_effect=fake), patch.object(
+            vm, "resolve", return_value=self.img
+        ), patch.object(vm, "validate_cloud"), patch.object(
+            vm.shutil, "which", return_value="tool"
+        ), patch.object(
+            vm, "output", return_value="rhel10-unknown"
+        ), patch.object(
+            vm, "prepare_disks"
+        ), patch.object(
+            vm, "wait_for_ip", return_value="192.0.2.10"
+        ), patch.object(
+            vm, "update_ssh_config"
+        ), patch.object(
+            vm.subprocess, "run"
+        ) as run, contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            vm.main(base)
+            refresh_calls = [
+                call.args[0]
+                for call in run.call_args_list
+                if call.args[0][0] == "virsh" and "pool-refresh" in call.args[0]
+            ]
+            self.assertEqual(
+                refresh_calls,
+                [
+                    ["virsh", "-c", vm.URI, "pool-refresh", "default"],
+                    ["virsh", "-c", vm.URI, "pool-refresh", "lustre"],
+                ],
+            )
+
+    def test_validate_cloud_header(self):
+        cfg = self.dir / "user-data.yaml"
+        body = "chpasswd:\n  list: |\n    admin:secret\n"
+        for good in ("#cloud-config\n", "#cloud-config  \r\n"):
+            cfg.write_text(good + body)
+            vm.validate_cloud(cfg)
+        for bad in (
+            body,
+            "\n#cloud-config\n" + body,
+            " #cloud-config\n" + body,
+            "#cloud-config-archive\n" + body,
+            "",
+        ):
+            cfg.write_text(bad)
+            with self.assertRaisesRegex(ValueError, "#cloud-config"):
+                vm.validate_cloud(cfg)
+        cfg.write_text("#cloud-config\nusers:\n  - name: admin\n")
+        with self.assertRaisesRegex(ValueError, "SSH public key or password"):
+            vm.validate_cloud(cfg)
